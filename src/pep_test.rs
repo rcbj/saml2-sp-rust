@@ -321,11 +321,11 @@ fn decide_asks_the_service_with_the_declared_claims_only() {
     let access = Access::new("read", "order", "42");
     assert!(matches!(sp.decide_session(&index, "L1", &login(), &access), Decision::Deny { .. }));
     assert_eq!(pdp.count("/access/v1/evaluation"), before);
-    index.add(SessionRecord { local_id: "L1".into(), person: "alice".into(), email: String::new(), idp_session: "IDP-S1".into(), expires_at_ms: None });
+    index.add(SessionRecord { local_id: "L1".into(), person: "alice".into(), email: "alice@example.com".into(), idp_session: "IDP-S1".into(), expires_at_ms: None });
     assert!(sp.decide_session(&index, "L1", &login(), &access).is_permit());
     index.remove("L1");
     assert!(matches!(sp.decide_session(&index, "L1", &login(), &access), Decision::Deny { .. }));
-    index.add(SessionRecord { local_id: "L2".into(), person: "alice".into(), email: String::new(), idp_session: "IDP-S2".into(), expires_at_ms: Some(1) });
+    index.add(SessionRecord { local_id: "L2".into(), person: "alice".into(), email: "alice@example.com".into(), idp_session: "IDP-S1".into(), expires_at_ms: Some(1) });
     assert!(matches!(sp.decide_session(&index, "L2", &login(), &access), Decision::Deny { .. }), "expired");
     assert_eq!(pdp.count("/access/v1/evaluation"), before + 1);
 
@@ -640,4 +640,49 @@ fn the_pep_key_must_differ_from_the_receivers_tls_client_key() {
     let fallback = create(json!({"pep": section("fallback", &other)})).unwrap();
     assert!(!fallback.config.ssf_client_is_separate());
     assert_ne!(fallback.config.ssf_tls().key, other, "the fallback is the SP key pair, which the PEP key may not be (held by the privateKey check)");
+}
+
+/// `decide_session` decides a person's access only on the session tracked
+/// for that person's sign-in: another user's login presented with this
+/// `local_id` (or the same person's login from another IdP session) is a
+/// Deny without asking. Threads deciding at once for their own sessions each
+/// get their own answer.
+#[test]
+fn decide_session_refuses_a_login_that_is_not_the_sessions_own() {
+    let pdp = start_pdp();
+    let sp = Arc::new(create(json!({"pep": pep_section(&pdp, "decide-own", json!({}))})).unwrap());
+    let access = Access::new("read", "order", "42");
+    let index = Arc::new(MemorySessionIndex::new(0));
+    let alice = login();
+    let mut bob = login();
+    for values in bob.attributes.values_mut() {
+        *values = values.iter().map(|v| v.replace("alice", "bob")).collect();
+    }
+    bob.session_index = "IDP-S9".into();
+    index.add(crate::session::tracked_from("A", &alice, "uid", None));
+    index.add(crate::session::tracked_from("B", &bob, "uid", None));
+    let before = pdp.count("/access/v1/evaluation");
+    assert!(matches!(sp.decide_session(&index, "A", &bob, &access), Decision::Deny { .. }), "bob's login on alice's session");
+    assert!(matches!(sp.decide_session(&index, "B", &alice, &access), Decision::Deny { .. }), "alice's login on bob's session");
+    let mut other_idp_session = alice.clone();
+    other_idp_session.session_index = "IDP-OTHER".into();
+    assert!(matches!(sp.decide_session(&index, "A", &other_idp_session, &access), Decision::Deny { .. }), "another IdP session");
+    assert_eq!(pdp.count("/access/v1/evaluation"), before, "nothing was asked");
+    pdp.decisions.lock().unwrap().extend(std::iter::repeat(true).take(16));
+    let barrier = Arc::new(std::sync::Barrier::new(16));
+    let handles: Vec<_> = (0..16).map(|i| {
+        let (sp, index, barrier) = (sp.clone(), index.clone(), barrier.clone());
+        let (own, local) = if i % 2 == 0 { (alice.clone(), "A") } else { (bob.clone(), "B") };
+        std::thread::spawn(move || {
+            barrier.wait();
+            sp.decide_session(&index, local, &own, &Access::new("read", "order", "42")).is_permit()
+        })
+    }).collect();
+    for handle in handles {
+        assert!(handle.join().unwrap(), "each user's own session is decided");
+    }
+    let subjects: Vec<String> = pdp.bodies("/access/v1/evaluation").iter().skip(before).map(|b| b["subject"]["id"].as_str().unwrap_or("").to_string()).collect();
+    // A decision cache may answer repeats; every one asked is alice or bob.
+    assert!(subjects.iter().all(|s| s == "alice" || s == "bob"), "{subjects:?}");
+    assert!(subjects.iter().any(|s| s == "alice") && subjects.iter().any(|s| s == "bob"), "{subjects:?}");
 }

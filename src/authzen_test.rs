@@ -28,7 +28,7 @@ use serde_json::{json, Map, Value};
 
 use super::support::*;
 use crate::pep::{Access, Decision};
-use crate::session::{MemorySessionIndex, SessionRecord};
+use crate::session::MemorySessionIndex;
 use crate::{SamlLogin, ServiceProvider};
 
 const CASES: &str = include_str!("authzen/cases.json");
@@ -115,7 +115,8 @@ fn ask(sp: &ServiceProvider, table: &Value, case: &Value) -> Decision {
         Some(state) => {
             let index = MemorySessionIndex::new(0);
             if state == "tracked" {
-                index.add(SessionRecord { local_id: SESSION.into(), person: "azn".into(), email: String::new(), idp_session: "IDP-AZN".into(), expires_at_ms: None });
+                // What the receiver's `track` records for this sign-in.
+                index.add(crate::session::tracked_from(SESSION, &login, "", None));
             }
             sp.decide_session(&index, SESSION, &login, &access)
         }

@@ -112,11 +112,16 @@ impl ServiceProvider {
     /// `decide` for the local session `local_id`, held in `sessions` (the
     /// receiver's index: `SignalsReceiver::session_index`). A session that
     /// ended (untracked at sign-out, expired, or ended by a CAEP or RISC event)
-    /// is denied without asking.
+    /// is denied without asking, and so is a `login` that is not the sign-in
+    /// `local_id` was tracked for (another person's, or another IdP
+    /// session's): one user's access is never decided on another's session.
     #[cfg(feature = "pep")]
     pub fn decide_session(&self, sessions: &crate::session::MemorySessionIndex, local_id: &str, login: &SamlLogin, access: &crate::pep::Access) -> crate::pep::Decision {
-        if !sessions.contains(local_id) {
+        let Some(record) = sessions.get(local_id) else {
             return crate::pep::Decision::Deny { why: "no signed-in session".into() };
+        };
+        if !crate::session::record_is_for(&record, login) {
+            return crate::pep::Decision::Deny { why: "the sign-in is not the one this session was tracked for".into() };
         }
         self.decide(login, access)
     }

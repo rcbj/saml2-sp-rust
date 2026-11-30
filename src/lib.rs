@@ -45,6 +45,8 @@ mod sp_test;
 #[cfg(test)]
 mod ssf_test;
 #[cfg(test)]
+mod concurrency_test;
+#[cfg(test)]
 mod plain_http_test;
 #[cfg(test)]
 mod configure_test;
