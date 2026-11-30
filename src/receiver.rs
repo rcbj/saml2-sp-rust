@@ -193,6 +193,8 @@ struct Inner {
     pep_stream: Mutex<Option<crate::pep::EventStream>>,
     state: Mutex<State>,
     sched: Mutex<Sched>,
+    /// Held for the whole of `start`, so concurrent starts make one stream.
+    starting: Mutex<()>,
     gate: Gate,
 }
 
@@ -278,6 +280,7 @@ impl SignalsReceiver {
                     handlers,
                 }),
                 sched: Mutex::new(Sched { running: false, generation: 0, inflight: None }),
+                starting: Mutex::new(()),
                 gate: Gate::new(),
             }),
         })
@@ -290,10 +293,15 @@ impl SignalsReceiver {
     /// next poll: sign-in never waits for the transmitter.
     pub fn track(&self, local_id: &str, login: &SamlLogin, expires_at_ms: Option<i64>) {
         let record = tracked_from(local_id, login, &self.inner.subject_attribute, expires_at_ms);
+        // The index change and its Add Subject calls happen under the queue's
+        // lock, the lock `forget` holds across its "does anybody else still
+        // hold this identifier?" check, so the transmitter always hears the
+        // calls in the order the index changed (see `forget`).
+        let mut calls = self.inner.subject_calls.lock().expect("subject calls");
         self.inner.index.add(record.clone());
         if self.inner.add_subjects {
             for (format, value) in identifiers(&record) {
-                self.queue_subject(SubjectCall { add: true, format, value });
+                self.push_subject(&mut calls, SubjectCall { add: true, format, value });
             }
         }
     }
@@ -311,7 +319,15 @@ impl SignalsReceiver {
         self.inner.subject_error.lock().expect("subject error").clone()
     }
 
+    /// Untracks `local_id` and queues Remove Subject for each identifier no
+    /// other session holds. The take, the check and the enqueue happen under
+    /// the queue's lock, which `track` also holds while it adds a session and
+    /// queues its Add Subject: otherwise a sign-in for the same person landing
+    /// between this check ("nobody else holds it") and this enqueue would
+    /// queue its Add first, and the transmitter would hear Add then Remove and
+    /// stop sending events about a person who is signed in.
     fn forget(&self, local_id: &str) {
+        let mut calls = self.inner.subject_calls.lock().expect("subject calls");
         let Some(record) = self.inner.index.take(local_id) else { return };
         if !self.inner.add_subjects {
             return;
@@ -319,13 +335,13 @@ impl SignalsReceiver {
         for (format, value) in identifiers(&record) {
             let others = if format == "email" { self.inner.index.by_email(&value) } else { self.inner.index.by_person(&value) };
             if others.is_empty() {
-                self.queue_subject(SubjectCall { add: false, format, value });
+                self.push_subject(&mut calls, SubjectCall { add: false, format, value });
             }
         }
     }
 
-    fn queue_subject(&self, call: SubjectCall) {
-        let mut calls = self.inner.subject_calls.lock().expect("subject calls");
+    /// Appends one call to the held queue, dropping the oldest past the bound.
+    fn push_subject(&self, calls: &mut Vec<SubjectCall>, call: SubjectCall) {
         if calls.len() >= MAX_SUBJECT_CALLS {
             calls.remove(0);
             self.inner.log.warn("ssf: too many Add/Remove Subject calls waiting for the transmitter; dropped the oldest");
@@ -405,6 +421,10 @@ impl SignalsReceiver {
 
     /// Discovers the transmitter, ensures one poll stream, and polls once before returning.
     pub fn start(&self) -> Result<(), SamlError> {
+        // One start at a time: two racing callers would each discover the
+        // transmitter and, with no poll stream yet, each create one. The
+        // second waits here and then finds the receiver running.
+        let _starting = self.inner.starting.lock().expect("starting");
         {
             let sched = self.inner.sched.lock().expect("sched");
             if sched.running {

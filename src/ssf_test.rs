@@ -51,6 +51,8 @@ pub(crate) struct TxState {
     add_status: u16,
     /// Whether the metadata publishes add_subject_endpoint and remove_subject_endpoint.
     subject_endpoints: bool,
+    /// Every poll request received.
+    pub(crate) polls: u64,
     /// Publishes this add_subject_endpoint instead of its own.
     add_endpoint: Option<String>,
 }
@@ -125,7 +127,7 @@ pub(crate) fn start_transmitter(hold: bool) -> Transmitter {
         hold: if hold { Some(Arc::new((Mutex::new(true), std::sync::Condvar::new()))) } else { None },
         entered: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
         held_once: false,
-        subject_calls: Vec::new(), add_status: 0, subject_endpoints: true, add_endpoint: None,
+        subject_calls: Vec::new(), add_status: 0, subject_endpoints: true, add_endpoint: None, polls: 0,
     }));
     let shared = state.clone();
     let url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -194,6 +196,7 @@ pub(crate) fn start_transmitter(hold: bool) -> Transmitter {
             return write(201, stream);
         }
         if req.path.starts_with("/ssf/poll/") {
+            shared.lock().unwrap().polls += 1;
             let failing = shared.lock().unwrap().poll_status;
             if failing != 0 {
                 return write(failing, json!({"err": "down"}));

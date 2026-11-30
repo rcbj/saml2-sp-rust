@@ -73,20 +73,8 @@ fn main() {
     };
     println!("saml2-sp demo on port {}, configuration {}", app.port, app.config_path);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = stop.clone();
-    let serving = app.clone();
     let port = app.port;
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            if flag.load(std::sync::atomic::Ordering::SeqCst) { break; }
-            let Ok(mut stream) = conn else { break; };
-            if flag.load(std::sync::atomic::Ordering::SeqCst) { break; }
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
-            let Some(req) = read_request(&mut stream) else { continue };
-            let response = route(&serving, &req);
-            let _ = write_response(&mut stream, &response);
-        }
-    });
+    serve(listener, app.clone(), stop.clone(), WORKERS, BACKLOG);
     let mut sig = 0i32;
     unsafe {
         libc::sigwait(&signals.0, &mut sig);
@@ -96,6 +84,59 @@ fn main() {
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = TcpStream::connect(("127.0.0.1", port));
+}
+
+/// The threads that serve requests, and the accepted connections that may
+/// wait for one: a burst beyond both is answered 503 at once rather than
+/// growing either without bound.
+const WORKERS: usize = 16;
+const BACKLOG: usize = 64;
+
+/// Serves `listener` on a fixed pool of `workers` threads, so one slow or
+/// idle client holds one worker (for at most the 20 s read timeout) and
+/// every other user is still answered. Accepted connections wait in a queue
+/// of `backlog`; when it is full the connection gets a 503 and is closed.
+/// Returns at once; the accept loop ends when `stop` is set and a connection
+/// arrives.
+fn serve(listener: TcpListener, app: Arc<App>, stop: Arc<std::sync::atomic::AtomicBool>, workers: usize, backlog: usize) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(backlog);
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..workers {
+        let rx = rx.clone();
+        let app = app.clone();
+        std::thread::spawn(move || loop {
+            let next = rx.lock().expect("queue").recv();
+            let Ok(mut stream) = next else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+            let Some(req) = read_request(&mut stream) else { continue };
+            let response = route(&app, &req);
+            let _ = write_response(&mut stream, &response);
+        });
+    }
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) { break; }
+            let Ok(stream) = conn else { continue };
+            if stop.load(std::sync::atomic::Ordering::SeqCst) { break; }
+            if let Err(std::sync::mpsc::TrySendError::Full(mut stream)) = tx.try_send(stream) {
+                busy(&mut stream);
+            }
+        }
+    });
+}
+
+/// Answers 503 on the accept thread, never waiting long: whatever request
+/// already arrived is read (so closing does not reset the connection before
+/// the client reads the answer) for at most a quarter of a second.
+fn busy(stream: &mut TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut sink = [0u8; 8192];
+    let _ = stream.read(&mut sink);
+    let _ = write_response(stream, &text(503, "text/plain", "busy"));
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.read(&mut sink);
 }
 
 struct SigSet(libc::sigset_t);
@@ -273,20 +314,7 @@ fn start_receiver(app: &App, sp: &ServiceProvider) {
     let sessions = app.sessions.clone();
     let for_untrack = built.clone();
     built.on("*", move |signal| {
-        remember_live_event(&events, &seq, signal);
-        // The assertion SessionIndex often is the IdP session, and on_end_sessions already dropped it.
-        // When it is only the assertion id, this demo still has that one login.
-        if signal.event_type == SESSION_REVOKED {
-            let sid = {
-                let mut guard = sessions.lock().expect("sessions");
-                if guard.len() != 1 { return Ok(()); }
-                let sid = guard.keys().next().cloned().expect("session");
-                guard.remove(&sid);
-                sid
-            };
-            for_untrack.untrack(&sid);
-            println!("ssf: the assertion SessionIndex is not the CAEP session id; ended this demo's one session");
-        }
+        on_any_event(&events, &seq, &sessions, &for_untrack, signal);
         Ok(())
     });
     *app.receiver.lock().expect("receiver") = Some(built.clone());
@@ -303,6 +331,41 @@ fn start_receiver(app: &App, sp: &ServiceProvider) {
         let stream = built.stream().get("stream_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         *state.lock().expect("state") = format!("polling stream {stream} at {transmitter}");
     });
+}
+
+/// Every received event: kept for the events tab (every signed-in user sees
+/// every event, by design), and a session-revoked the receiver could not
+/// match by IdP session ends the sessions of its subject only.
+fn on_any_event(events: &Mutex<Vec<LiveEvent>>, seq: &std::sync::atomic::AtomicU64, sessions: &Mutex<HashMap<String, Held>>, receiver: &SignalsReceiver, signal: &SignalEvent) {
+    remember_live_event(events, seq, signal);
+    if signal.event_type == SESSION_REVOKED && !signal.ended {
+        end_by_subject(sessions, receiver, signal);
+    }
+}
+
+/// A session-revoked event that named an IdP session this demo does not
+/// hold (iya-sts's CAEP session id is not always the assertion's
+/// SessionIndex) ends the local sessions of the person or email address the
+/// event is about, and nobody else's: with several people signed in, one
+/// person's revocation never signs another out.
+fn end_by_subject(sessions: &Mutex<HashMap<String, Held>>, receiver: &SignalsReceiver, signal: &SignalEvent) {
+    let index = receiver.session_index();
+    let mut ids = Vec::new();
+    if let Some(person) = signal.subject.get("person").filter(|s| !s.is_empty()) {
+        ids.extend(index.by_person(person));
+    }
+    if let Some(email) = signal.subject.get("email").filter(|s| !s.is_empty()) {
+        for id in index.by_email(email) {
+            if !ids.contains(&id) { ids.push(id); }
+        }
+    }
+    if ids.is_empty() { return; }
+    {
+        let mut guard = sessions.lock().expect("sessions");
+        for id in &ids { guard.remove(id); }
+    }
+    for id in &ids { receiver.untrack(id); }
+    println!("ssf: session-revoked for its subject ended {} local session(s)", ids.len());
 }
 
 struct Request { method: String, path: String, query: String, headers: HashMap<String, String>, body: String }
@@ -1558,6 +1621,145 @@ mod tests {
     /// (the install script's one row, `subject.acr` -> `urn:example:acr`),
     /// the bound-application pull, and the PIP, which answers `attr1` per
     /// person from its own directory: the assertion never carries it.
+    /// `name` signed in: a login of their own and a tracked session.
+    fn person_login(name: &str) -> SamlLogin {
+        let mut login = alice();
+        for values in login.attributes.values_mut() { *values = values.iter().map(|v| v.replace("alice", name)).collect(); }
+        login.attributes.insert(saml2_sp::DEFAULT_SUBJECT_ATTRIBUTE.into(), vec![format!("urn:uuid:{name}")]);
+        login.session_index = format!("idp-{name}");
+        login
+    }
+
+    fn revoked(subject: &[(&str, &str)], sessions: Vec<String>, ended: bool) -> SignalEvent {
+        SignalEvent {
+            event_type: SESSION_REVOKED.into(), payload: Map::new(),
+            subject: subject.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            jti: "j1".into(), sessions, ended, iat: None, txn: None,
+        }
+    }
+
+    /// The demo's `*` handler with A and B signed in: a session-revoked about
+    /// A ends A's sessions only. Before the fix the handler ended "the one
+    /// remaining session" on ANY session-revoked, so once the receiver had
+    /// ended A's, it ended B's too; and an event about nobody here ended
+    /// whoever was signed in alone.
+    #[test]
+    fn concurrency_session_revoked_for_a_never_ends_b() {
+        let app = app();
+        let receiver = SignalsReceiver::new(ReceiverOptions {
+            transmitter: "http://127.0.0.1:1".into(), on_end_sessions: Some(Arc::new(|_, _| Ok(()))), ..ReceiverOptions::default()
+        }).unwrap();
+        *app.receiver.lock().unwrap() = Some(receiver.clone());
+        let (a, _) = remember_sign_in(&app, &person_login("anna"));
+        let (b, _) = remember_sign_in(&app, &person_login("bert"));
+        let index = receiver.session_index();
+        // The receiver matched A by IdP session and ended it (on_end_sessions).
+        app.sessions.lock().unwrap().remove(&a);
+        receiver.untrack(&a);
+        on_any_event(&app.events, &app.event_seq, &app.sessions, &receiver, &revoked(&[("idp_session", "idp-anna")], vec![a.clone()], true));
+        assert!(app.sessions.lock().unwrap().contains_key(&b) && index.contains(&b), "bert stays signed in");
+        // An event about somebody who is not signed in here ends nobody.
+        on_any_event(&app.events, &app.event_seq, &app.sessions, &receiver, &revoked(&[("person", "urn:uuid:carl"), ("idp_session", "x")], vec![], false));
+        assert!(app.sessions.lock().unwrap().contains_key(&b), "an event about carl leaves bert alone");
+        // An IdP session the demo does not hold, but the subject is bert: bert's sessions end.
+        let (b2, _) = remember_sign_in(&app, &person_login("bert"));
+        let (c, _) = remember_sign_in(&app, &person_login("carl"));
+        on_any_event(&app.events, &app.event_seq, &app.sessions, &receiver, &revoked(&[("person", "urn:uuid:bert"), ("idp_session", "unknown")], vec![], false));
+        let held = app.sessions.lock().unwrap();
+        assert!(!held.contains_key(&b) && !held.contains_key(&b2), "bert's sessions end");
+        assert!(held.contains_key(&c) && index.contains(&c), "carl's does not");
+        assert!(!index.contains(&b) && !index.contains(&b2));
+        drop(held);
+        // And by email.
+        on_any_event(&app.events, &app.event_seq, &app.sessions, &receiver, &revoked(&[("email", "CARL@example.com")], vec![], false));
+        assert!(!app.sessions.lock().unwrap().contains_key(&c));
+        assert_eq!(app.events.lock().unwrap().len(), 4, "every event is still shown");
+    }
+
+    fn http_get(port: u16, path: &str, sid: Option<&str>) -> std::io::Result<(u16, String)> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let cookie = sid.map(|s| format!("cookie: sid={s}\r\n")).unwrap_or_default();
+        stream.write_all(format!("GET {path} HTTP/1.1\r\nhost: x\r\n{cookie}\r\n").as_bytes())?;
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out)?;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let status = text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        Ok((status, text))
+    }
+
+    /// Several users (cookie jars) at once while other clients hold
+    /// connections open without sending a request: every user is answered
+    /// promptly, and each sees only their own session. Before the fix the
+    /// demo served one connection at a time, so one idle client stalled
+    /// everybody for the 20 s read timeout.
+    #[test]
+    fn concurrency_the_demo_serves_users_in_parallel_each_seeing_their_own_session() {
+        const USERS: usize = 8;
+        let app = Arc::new(app());
+        let sids: Vec<String> = (0..USERS).map(|i| {
+            let (sid, _) = remember_sign_in(&app, &person_login(&format!("user{i}")));
+            sid
+        }).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        serve(listener, app.clone(), stop.clone(), 6, 16);
+        // Two clients that connect and say nothing.
+        let idle: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(100));
+        let barrier = Arc::new(std::sync::Barrier::new(USERS));
+        let began = std::time::Instant::now();
+        let handles: Vec<_> = sids.iter().cloned().enumerate().map(|(i, sid)| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                (i, http_get(port, "/", Some(&sid)))
+            })
+        }).collect();
+        for handle in handles {
+            let (i, answer) = handle.join().unwrap();
+            let (status, body) = answer.unwrap_or_else(|e| panic!("user{i} was not answered: {e}"));
+            assert_eq!(status, 200, "user{i}");
+            assert!(body.contains(&format!("Signed in as user{i}<")), "user{i} sees their own session");
+            for j in (0..USERS).filter(|j| *j != i) {
+                assert!(!body.contains(&format!("Signed in as user{j}<")), "user{i} never sees user{j}'s");
+            }
+        }
+        assert!(began.elapsed() < Duration::from_secs(5), "served in parallel: {:?}", began.elapsed());
+        let (status, body) = http_get(port, "/", None).unwrap();
+        assert!(status == 200 && body.contains("Sign in with SAML 2.0"), "no cookie, no session");
+        drop(idle);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+    }
+
+    /// The pool is bounded: with every worker held and the queue full, a
+    /// further connection is answered 503 at once instead of a new thread.
+    #[test]
+    fn concurrency_the_demo_pool_is_bounded_and_says_busy() {
+        let app = Arc::new(app());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        serve(listener, app, stop.clone(), 2, 2);
+        let mut idle = Vec::new();
+        for _ in 0..4 {
+            idle.push(TcpStream::connect(("127.0.0.1", port)).unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let began = std::time::Instant::now();
+        let (status, _) = http_get(port, "/healthz", None).unwrap();
+        assert_eq!(status, 503);
+        assert!(began.elapsed() < Duration::from_secs(3));
+        drop(idle);
+        std::thread::sleep(Duration::from_millis(200));
+        let (status, body) = http_get(port, "/healthz", None).unwrap();
+        assert!(status == 200 && body.ends_with("ok"), "served again once the idle clients leave");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+    }
+
     #[cfg(feature = "local")]
     mod protected_pages {
         use super::*;
