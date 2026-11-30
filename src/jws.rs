@@ -3,7 +3,6 @@
 
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use rsa::BigUint;
 use p256::ecdsa::signature::hazmat::PrehashVerifier as P256Prehash;
 use p256::ecdsa::Signature as P256Signature;
 use p256::ecdsa::VerifyingKey as P256Key;
@@ -72,7 +71,7 @@ fn key_for_jwk(jwk: &Map<String, Value>) -> Result<Public, SamlError> {
         "RSA" => {
             let n = b64url_decode(&string_of(jwk.get("n").unwrap_or(&Value::Null)), "key")?;
             let e = b64url_decode(&string_of(jwk.get("e").unwrap_or(&Value::Null)), "key")?;
-            let public = RsaPublicKey::new(BigUint::from_bytes_be(&n), BigUint::from_bytes_be(&e))
+            let public = RsaPublicKey::new(rsa::BoxedUint::from_be_slice_vartime(&n), rsa::BoxedUint::from_be_slice_vartime(&e))
                 .map_err(|e| err("signature", format!("the transmitter's key {kid} cannot be read: {e}")))?;
             Ok(Public::Rsa(public))
         }
@@ -115,9 +114,9 @@ fn verify_jws(key: &Public, spec: &JwsAlg, data: &[u8], sig: &[u8]) -> bool {
     if spec.pss {
         let Public::Rsa(key) = key else { return false };
         return match spec.hash {
-            "sha384" => key.verify(Pss::new::<Sha384>(), &digest, sig).is_ok(),
-            "sha512" => key.verify(Pss::new::<Sha512>(), &digest, sig).is_ok(),
-            _ => key.verify(Pss::new::<Sha256>(), &digest, sig).is_ok(),
+            "sha384" => key.verify(Pss::<Sha384>::new(), &digest, sig).is_ok(),
+            "sha512" => key.verify(Pss::<Sha512>::new(), &digest, sig).is_ok(),
+            _ => key.verify(Pss::<Sha256>::new(), &digest, sig).is_ok(),
         };
     }
     if spec.p1363 {

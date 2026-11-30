@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use saml2_sp::{AcsBody, LoginOptions, ReceiverOptions, SamlLogin, ServiceProvider, SignalEvent, SignalsReceiver};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
@@ -1308,7 +1308,7 @@ fn b64url_decode(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
 
 fn random(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut buf);
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut buf);
     buf
 }
 

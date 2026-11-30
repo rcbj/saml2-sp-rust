@@ -93,10 +93,10 @@ fn unwrap_key(encrypted_key: &Elem, key: &RsaPrivateKey) -> Result<Vec<u8>, Saml
     let raw = values.first().map(|v| v.text.trim()).unwrap_or("");
     let blob = b64_decode(raw).map_err(|_| decrypt_fail("the content key could not be unwrapped with this service provider's key"))?;
     let plain = match digest {
-        "sha1" => key.decrypt(Oaep::new::<Sha1>(), &blob),
-        "sha256" => key.decrypt(Oaep::new::<Sha256>(), &blob),
-        "sha384" => key.decrypt(Oaep::new::<Sha384>(), &blob),
-        "sha512" => key.decrypt(Oaep::new::<Sha512>(), &blob),
+        "sha1" => key.decrypt(Oaep::<Sha1>::new(), &blob),
+        "sha256" => key.decrypt(Oaep::<Sha256>::new(), &blob),
+        "sha384" => key.decrypt(Oaep::<Sha384>::new(), &blob),
+        "sha512" => key.decrypt(Oaep::<Sha512>::new(), &blob),
         _ => return Err(decrypt_fail(format!("the OAEP digest {digest} is not supported"))),
     };
     plain.map_err(|_| decrypt_fail("the content key could not be unwrapped with this service provider's key"))

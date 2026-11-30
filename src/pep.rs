@@ -105,7 +105,7 @@ pub(crate) fn pem_thumbprint(pem: &str) -> Option<String> {
 fn rsa_jwk(key: &rsa::RsaPrivateKey) -> Value {
     use base64::Engine as _;
     let b64 = |bytes: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    json!({"kty": "RSA", "n": b64(key.n().to_bytes_be()), "e": b64(key.e().to_bytes_be())})
+    json!({"kty": "RSA", "n": b64(key.n().to_be_bytes_trimmed_vartime().into_vec()), "e": b64(key.e().to_be_bytes_trimmed_vartime().into_vec())})
 }
 
 /// The PEP's subject for a validated SAML sign-in.
