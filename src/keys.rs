@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 use base64::Engine as _;
-use rsa::BigUint;
-use rand::rngs::OsRng;
 use rcgen::{CertificateParams, DnType, IsCa, KeyPair as RcKeyPair, KeyUsagePurpose, ExtendedKeyUsagePurpose};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey};
@@ -73,7 +71,7 @@ pub fn create_self_signed_key_pair(common_name: &str, days: i64, bits: usize) ->
 pub fn create_self_signed_key_pair_for(subject: &CertificateSubject, days: i64, bits: usize) -> Result<KeyMaterial, SamlError> {
     let days = if days <= 0 { 1095 } else { days };
     let bits = if bits == 0 { 3072 } else { bits };
-    let private_key = RsaPrivateKey::new(&mut OsRng, bits).map_err(|e| err("config", format!("the key could not be generated: {e}")))?;
+    let private_key = RsaPrivateKey::new(&mut rand::rng(), bits).map_err(|e| err("config", format!("the key could not be generated: {e}")))?;
     let pkcs8 = private_key.to_pkcs8_der().map_err(|e| err("config", format!("the key could not be encoded: {e}")))?;
     let rc_key = RcKeyPair::try_from(pkcs8.as_bytes()).map_err(|e| err("config", format!("the key could not be read for the certificate: {e}")))?;
     let not_before = OffsetDateTime::now_utc() - Duration::seconds(60);
@@ -173,8 +171,8 @@ pub(crate) fn public_from_cert(der: &[u8]) -> Result<rsa::RsaPublicKey, SamlErro
     let parsed = cert.public_key().parsed().map_err(|e| err("metadata", format!("a certificate cannot be read: {e}")))?;
     match parsed {
         PublicKey::RSA(key) => {
-            let n = BigUint::from_bytes_be(key.modulus);
-            let e = BigUint::from_bytes_be(key.exponent);
+            let n = rsa::BoxedUint::from_be_slice_vartime(key.modulus);
+            let e = rsa::BoxedUint::from_be_slice_vartime(key.exponent);
             rsa::RsaPublicKey::new(n, e).map_err(|e| err("metadata", format!("a certificate cannot be read: {e}")))
         }
         _ => Err(err("metadata", "a certificate is not an RSA key")),

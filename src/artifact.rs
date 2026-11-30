@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-use rand::RngCore;
+use rand::Rng;
 use rsa::RsaPrivateKey;
 use sha1::{Digest, Sha1};
 
@@ -15,7 +15,7 @@ use crate::xml::BINDING_SOAP;
 
 pub(crate) fn new_id() -> String {
     let mut buf = [0u8; 20];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     let mut out = String::from("_");
     for byte in buf {
         out.push_str(&format!("{byte:02x}"));
