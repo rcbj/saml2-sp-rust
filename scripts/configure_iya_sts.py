@@ -205,6 +205,9 @@ def endpoints_for(entity_id: str, acs_url: str, options: dict) -> dict:
         base = urllib.parse.urlsplit(public if public.endswith("/") else f"{public}/")
 
         def move(value: str) -> str:
+            # An identifier that is not an http(s) URL is the application name and stays as written.
+            if not value.startswith(("http://", "https://")):
+                return value
             parsed = urllib.parse.urlsplit(value)
             hostname = base.hostname or ""
             if ":" in hostname:
