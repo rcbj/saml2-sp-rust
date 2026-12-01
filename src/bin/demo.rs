@@ -683,7 +683,7 @@ fn page(app: &App, req: &Request) -> Response {
     let state = app.receiver_state.lock().expect("state").clone();
     if let Some(current) = current_session(app, req) {
         let sid = cookie_value(req, "sid");
-        // Three tabs: Session, CAEP & RISC events, and Policy enforcement.
+        // Three tabs: Identity, CAEP & RISC events, and Policy enforcement.
         let tab = match query_value(&req.query, "tab").as_str() {
             "pep" => "pep",
             "events" => "events",
@@ -728,7 +728,7 @@ fn page(app: &App, req: &Request) -> Response {
         let body = format!(
             "<h1>Signed in as {}</h1><nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">{}{}{}</nav><p id=\"signal-banner\" class=\"problem\" hidden></p><p id=\"signal-toast\" class=\"notice\" hidden></p><div role=\"tabpanel\" id=\"panel\" data-base=\"\" data-tab=\"{tab}\" data-last-id=\"{last_id}\">{content}</div><script src=\"/app.js\" defer></script><script src=\"/panes.js\" defer></script>",
             escape(&display_name(&current.login)),
-            tab_link("session", "/", "Session"),
+            tab_link("session", "/", "Identity"),
             tab_link("events", "/?tab=events", &format!("CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">{count}</span>")),
             tab_link("pep", "/?tab=pep", "Policy enforcement"),
         );
@@ -1264,7 +1264,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
 }
 
 fn write_response(stream: &mut TcpStream, response: &Response) -> std::io::Result<()> {
-    let reason = match response.status { 200 => "OK", 302 => "Found", 303 => "See Other", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 500 => "Internal Server Error", 503 => "Service Unavailable", _ => "OK" };
+    let reason = match response.status { 200 => "OK", 201 => "Created", 204 => "No Content", 302 => "Found", 303 => "See Other", 304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 500 => "Internal Server Error", 503 => "Service Unavailable", _ => "OK" };
     let mut head = format!("HTTP/1.1 {} {reason}\r\n", response.status);
     let mut saw_length = false;
     for (name, value) in &response.headers {
@@ -1572,6 +1572,13 @@ mod tests {
         assert!(!anonymous.contains("site-nav") && !anonymous.contains("acct-menu") && !anonymous.contains("/logout"), "nothing to link to before a sign-in");
         let home = html(route(&app(), &get("/")));
         assert!(!home.contains("action=\"/logout\""), "sign-out is only in the menu");
+        let app = app();
+        let (sid, _) = remember_sign_in(&app, &alice());
+        let mut signed_req = get("/");
+        signed_req.headers.insert("cookie".into(), format!("sid={sid}"));
+        let signed = html(route(&app, &signed_req));
+        assert!(signed.contains("role=\"tab\" href=\"/\" aria-selected=\"true\" aria-current=\"page\">Identity</a>"), "the first tab's accessible name is Identity: {signed}");
+        assert!(signed.contains("CAEP &amp; RISC events") && signed.contains(">Policy enforcement</a>"), "{signed}");
     }
 
     #[test]
@@ -1994,6 +2001,332 @@ mod tests {
             }
             assert!(script.contains("OWN_POLICY_IDS = (\"urn:saml-sp-demo:samlspdemo:orders\",)") && ORDERS_XML.contains("PolicyId=\"urn:saml-sp-demo:samlspdemo:orders\""));
             assert!(ORDERS_XML.contains(ATTR1) && ORDERS_XML.contains("string-bag-size"));
+        }
+
+        /// The whole browser walk on one PEP: signed out, the allowed user
+        /// (tabs, one verification log row, then 3/2/1), then the denied user
+        /// (attribute refused, order read still permitted, 6/3/3).
+        #[test]
+        fn demo_flow_matches_the_policy() {
+            let app = flow_demo();
+            for path in ["/attribute-protected", "/orders/42"] {
+                let (status, body, _) = call(&app, "GET", path, "");
+                assert_eq!(status, 401, "{path}: {body}");
+                assert!(body.contains("<h1>Sign in first</h1>"), "{path}: {body}");
+            }
+
+            let allowed = signed_in(&app, &person("saml-demo-user", true));
+            let (status, home, _) = call(&app, "GET", "/", &allowed);
+            assert_eq!(status, 200, "{home}");
+            for part in ["role=\"tablist\"", ">Identity<", "CAEP &amp; RISC events", ">Policy enforcement<"] {
+                assert!(home.contains(part), "missing {part} in {home}");
+            }
+
+            let (status, events, _) = call(&app, "GET", "/?tab=events", &allowed);
+            assert_eq!(status, 200, "{events}");
+            assert!(events.contains("Ask for a verification event"), "{events}");
+            assert!(!events.contains("class=\"log-item\""), "a log row before verify: {events}");
+            assert_counts(&app, &allowed, 0, 0, 0);
+
+            let (status, _, headers) = call(&app, "POST", "/signals/verify", &allowed);
+            assert_eq!(status, 303, "verify");
+            assert!(header(&headers, "location").contains("verify=sent"), "{}", header(&headers, "location"));
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut reported = call(&app, "GET", "/?tab=events", &allowed);
+            while std::time::Instant::now() < deadline && reported.1.matches("class=\"log-item\"").count() != 1 {
+                std::thread::sleep(Duration::from_millis(50));
+                reported = call(&app, "GET", "/?tab=events", &allowed);
+            }
+            assert_eq!(reported.0, 200, "{}", reported.1);
+            assert_eq!(reported.1.matches("class=\"log-item\"").count(), 1, "one verification log row (class log-item): {}", reported.1);
+            assert!(reported.1.contains("<strong>verification</strong>"), "the row names the verification event: {}", reported.1);
+
+            let (status, attribute, _) = call(&app, "GET", "/attribute-protected", &allowed);
+            assert_eq!(status, 200, "{attribute}");
+            assert!(attribute.contains("abc123"), "{attribute}");
+            let (status, order, _) = call(&app, "GET", "/orders/42", &allowed);
+            assert_eq!(status, 200, "{order}");
+            assert!(order.contains("Order 42") && order.contains("The PEP permitted <code>read</code>"), "{order}");
+            let (status, write, _) = call(&app, "POST", "/orders/42", &allowed);
+            assert_eq!(status, 403, "{write}");
+            assert!(write.contains("<h1>Not allowed</h1>"), "{write}");
+            assert_counts(&app, &allowed, 3, 2, 1);
+
+            let denied = signed_in(&app, &person("saml-demo-denied", true));
+            let (status, denied_home, _) = call(&app, "GET", "/", &denied);
+            assert_eq!(status, 200, "{denied_home}");
+            assert!(denied_home.contains(">Policy enforcement<"), "{denied_home}");
+            assert_counts(&app, &denied, 3, 2, 1);
+
+            let (status, denied_attribute, _) = call(&app, "GET", "/attribute-protected", &denied);
+            assert_eq!(status, 403, "{denied_attribute}");
+            let (status, denied_order, _) = call(&app, "GET", "/orders/42", &denied);
+            assert_eq!(status, 200, "{denied_order}");
+            let (status, denied_write, _) = call(&app, "POST", "/orders/42", &denied);
+            assert_eq!(status, 403, "{denied_write}");
+            assert_counts(&app, &denied, 6, 3, 3);
+        }
+
+        fn call(app: &App, method: &str, target: &str, sid: &str) -> (u16, String, Vec<(String, String)>) {
+            let (path, query) = match target.split_once('?') {
+                Some((path, query)) => (path.to_string(), query.to_string()),
+                None => (target.to_string(), String::new()),
+            };
+            let mut req = get(&path);
+            req.method = method.into();
+            req.query = query;
+            if !sid.is_empty() {
+                req.headers.insert("cookie".into(), format!("sid={sid}"));
+            }
+            let answer = route(app, &req);
+            (answer.status, String::from_utf8(answer.body).unwrap(), answer.headers)
+        }
+
+        fn header<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
+            headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str()).unwrap_or("")
+        }
+
+        fn counts_of(body: &str) -> (i64, i64, i64) {
+            let cell = |label: &str| {
+                let needle = format!("<th>{label}</th><td>");
+                let at = body.find(&needle).unwrap_or_else(|| panic!("missing {needle} in {body}"));
+                let rest = &body[at + needle.len()..];
+                let end = rest.find("</td>").unwrap_or_else(|| panic!("missing </td> after {label}"));
+                rest[..end].trim().parse().unwrap_or_else(|_| panic!("not a count: {}", &rest[..end]))
+            };
+            (cell("Decisions"), cell("Allowed"), cell("Denied"))
+        }
+
+        fn assert_counts(app: &App, sid: &str, decisions: i64, allowed: i64, denied: i64) {
+            let (status, page, _) = call(app, "GET", "/?tab=pep", sid);
+            assert_eq!(status, 200, "{page}");
+            assert_eq!(counts_of(&page), (decisions, allowed, denied), "policy tab Decisions/Allowed/Denied: {page}");
+            let (status, body, _) = call(app, "GET", "/pep-status", sid);
+            assert_eq!(status, 200, "{body}");
+            let status: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let d = &status["decisions"];
+            assert_eq!(
+                (d["total"].as_i64(), d["allowed"].as_i64(), d["denied"].as_i64()),
+                (Some(decisions), Some(allowed), Some(denied)),
+                "pep-status decisions.total/allowed/denied (denied is the refused count): {status}"
+            );
+        }
+
+        /// A service provider whose receiver is on (no `signals: false`), with
+        /// a local PEP on the flow PDP.
+        fn flow_provider(pep: Value) -> ServiceProvider {
+            let sp_keys = saml2_sp::create_self_signed_key_pair("sp.demo.test", 1, 2048).unwrap();
+            let idp_keys = saml2_sp::create_self_signed_key_pair("idp.demo.test", 1, 2048).unwrap();
+            let body: String = idp_keys.certificate_pem.lines().filter(|line| !line.starts_with("-----")).collect();
+            let metadata = format!("<md:EntityDescriptor xmlns:md=\"urn:oasis:names:tc:SAML:2.0:metadata\" xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" entityID=\"http://127.0.0.1:9\"><md:IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"><md:KeyDescriptor use=\"signing\"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{body}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor><md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"http://127.0.0.1:9/sso\"/></md:IDPSSODescriptor></md:EntityDescriptor>");
+            let config: Map<String, Value> = serde_json::from_value(json!({
+                "entityId": "http://127.0.0.1:9/saml/metadata", "acsUrl": "http://127.0.0.1:9/saml/acs",
+                "privateKey": sp_keys.private_key_pem, "certificate": sp_keys.certificate_pem, "idpMetadata": metadata,
+                "pep": pep,
+            })).unwrap();
+            ServiceProvider::create(&config, "", None).unwrap()
+        }
+
+        fn flow_demo() -> App {
+            let pdp = flow_pdp();
+            let transmitter = flow_transmitter();
+            let key = std::env::temp_dir().join(format!("saml-demo-flow-{}-{}.pem", std::process::id(), b64url(&random(9))));
+            std::fs::write(&key, rcgen::KeyPair::generate().unwrap().serialize_pem()).unwrap();
+            let sp = flow_provider(json!({"name": "pep-saml-demo", "mode": "local", "assertionKey": key.to_string_lossy(), "pdpUrl": pdp,
+                "heartbeatIntervalMs": 60000, "pollIntervalMs": 60000, "decisionRecords": false}));
+            let _ = std::fs::remove_file(&key);
+            let pep = sp.pep().expect("a pep section makes a PEP");
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !pep.status().holds_policy {
+                assert!(std::time::Instant::now() < deadline, "the local PEP never held the demo's policy: {}", pep.status().last_error);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let mut app = app();
+            app.ssf_transmitter = transmitter;
+            app.ssf_poll_ms = 50;
+            app.ssf_add_subjects = false;
+            start_receiver(&app, &sp);
+            assert!(app.sp.set(Ok(sp)).is_ok());
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let state = app.receiver_state.lock().unwrap().clone();
+                if state.contains("polling") { break; }
+                assert!(std::time::Instant::now() < deadline, "the receiver did not start: {state}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            app
+        }
+
+        /// Token is DPoP. Every other call needs Authorization DPoP and a DPoP
+        /// header. Catalogue and policies carry the sync token as an ETag.
+        /// attr1 is abc123 only when the body contains the allowed subject.
+        fn flow_pdp() -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://127.0.0.1:{}/realm/demo", listener.local_addr().unwrap().port());
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(mut stream) = conn else { continue };
+                    std::thread::spawn(move || {
+                        if let Some(req) = read_request(&mut stream) {
+                            let _ = write_response(&mut stream, &flow_pdp_answer(&req));
+                        }
+                    });
+                }
+            });
+            url
+        }
+
+        fn flow_pdp_answer(req: &Request) -> Response {
+            let path = req.path.trim_start_matches("/realm/demo");
+            let dpop = req.headers.get("authorization").is_some_and(|value| value.starts_with("DPoP "))
+                && req.headers.get("dpop").is_some_and(|value| !value.is_empty());
+            if path != "/oauth2/token" && !dpop {
+                return text(401, "application/json", &json!({"error": "invalid_token"}).to_string());
+            }
+            let cached = |token: &str, body: String| {
+                let etag = format!("\"{token}\"");
+                if req.headers.get("if-none-match").is_some_and(|value| value == &etag) {
+                    let mut response = text(304, "application/json", "");
+                    response.headers.push(("etag".into(), etag));
+                    return response;
+                }
+                let mut response = text(200, "application/json", &body);
+                response.headers.push(("etag".into(), etag));
+                response
+            };
+            match path {
+                "/oauth2/token" => text(200, "application/json", &json!({"access_token": "demo-pep-token", "token_type": "DPoP", "expires_in": 300}).to_string()),
+                "/xacml/pep/register" => text(201, "application/json", &json!({"registered": true, "identity": "uid=pep-saml-demo,ou=users,dc=demo"}).to_string()),
+                "/xacml/pep/heartbeat" => text(200, "application/json", &json!({"acknowledged": true, "syncToken": "p1", "current": true, "action": ""}).to_string()),
+                "/xacml/pep/authzen-catalogue" => cached("c1", json!({"syncToken": "c1", "realm": "demo",
+                    "rows": [{"object": "subject", "property": "acr", "attributeId": "urn:example:acr"}],
+                    "fgaApplications": ["http://127.0.0.1:9/saml/metadata"], "settings": {"obligationsProfile": false}}).to_string()),
+                "/xacml/pep/policies" => cached("p1", json!({"syncToken": "p1", "scope": "bound-application", "source": "application",
+                    "policies": [{"name": "saml2-sp demo", "policyId": "urn:saml-sp-demo:samlspdemo:orders", "kind": "Policy", "version": "1.0",
+                        "isRoot": true, "description": "", "document": ORDERS_XML}], "withheld": [], "note": ""}).to_string()),
+                "/xacml/pip" => text(200, "application/xml", &pip_marked(&req.body, ">saml-demo-user<")),
+                "/admin-api/pep-audit" => text(200, "application/json", &json!({"acknowledged": 0}).to_string()),
+                _ => text(404, "application/json", &json!({"error": "not_found"}).to_string()),
+            }
+        }
+
+        /// attr1 is abc123 only when `marker` occurs in the PIP body.
+        fn pip_marked(query: &str, marker: &str) -> String {
+            let value = if query.contains(marker) { "abc123" } else { "not-abc123" };
+            let attribute = |tag: &str, name: &str| {
+                let start = tag.find(&format!("{name}=\""))? + name.len() + 2;
+                let end = tag[start..].find('"')? + start;
+                Some(tag[start..end].to_string())
+            };
+            let mut by_category: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+            for piece in query.split("<AttributeDesignator").skip(1) {
+                let tag = &piece[..piece.find("/>").unwrap_or(piece.len())];
+                let (Some(category), Some(id), Some(data_type)) = (attribute(tag, "Category"), attribute(tag, "AttributeId"), attribute(tag, "DataType")) else { continue };
+                if !id.contains("attr1") { continue; }
+                by_category.entry(category).or_default().push_str(&format!(
+                    "<Attribute AttributeId=\"{id}\" IncludeInResult=\"false\"><AttributeValue DataType=\"{data_type}\">{value}</AttributeValue></Attribute>"
+                ));
+            }
+            let xacml = "urn:oasis:names:tc:xacml:3.0:core:schema:wd-17";
+            let mut out = String::from("<PIPResponse xmlns=\"urn:sts:xacml:pip:1.0\">");
+            for (category, attributes) in by_category {
+                out.push_str(&format!("<Attributes xmlns=\"{xacml}\" Category=\"{category}\">{attributes}</Attributes>"));
+            }
+            out.push_str("</PIPResponse>");
+            out
+        }
+
+        /// Poll delivery. `sets` is a jti-to-SET object, which is what this
+        /// receiver reads. Verify enqueues one verification SET. The receiver
+        /// sends no Authorization on these calls.
+        fn flow_transmitter() -> String {
+            let key = Arc::new(rsa::RsaPrivateKey::new(&mut rand::rng(), 2048).unwrap());
+            let jwk = transmitter_jwk(&key);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let base = url.clone();
+            let queue: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(mut stream) = conn else { continue };
+                    let (base, key, jwk, queue) = (base.clone(), key.clone(), jwk.clone(), queue.clone());
+                    std::thread::spawn(move || {
+                        if let Some(req) = read_request(&mut stream) {
+                            let _ = write_response(&mut stream, &transmitter_answer(&base, &key, &jwk, &queue, &req));
+                        }
+                    });
+                }
+            });
+            url
+        }
+
+        fn transmitter_jwk(key: &rsa::RsaPrivateKey) -> Value {
+            use rsa::traits::PublicKeyParts;
+            let public = rsa::RsaPublicKey::from(key);
+            json!({"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "k1",
+                "n": b64url(&public.n().to_be_bytes_trimmed_vartime()),
+                "e": b64url(&public.e().to_be_bytes_trimmed_vartime())})
+        }
+
+        fn sign_set(key: &rsa::RsaPrivateKey, payload: &Value) -> String {
+            let header = json!({"alg": "RS256", "kid": "k1", "typ": "secevent+jwt"});
+            let head = b64url(&serde_json::to_vec(&header).unwrap());
+            let body = b64url(&serde_json::to_vec(payload).unwrap());
+            let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("{head}.{body}").as_bytes());
+            let sig = key.sign(rsa::pkcs1v15::Pkcs1v15Sign::new::<sha2::Sha256>(), &digest).unwrap();
+            format!("{head}.{body}.{}", b64url(&sig))
+        }
+
+        fn transmitter_answer(base: &str, key: &rsa::RsaPrivateKey, jwk: &Value, queue: &Mutex<HashMap<String, String>>, req: &Request) -> Response {
+            let json_body = |status: u16, value: Value| text(status, "application/json", &value.to_string());
+            if req.path == "/.well-known/ssf-configuration" {
+                return json_body(200, json!({
+                    "issuer": base, "jwks_uri": format!("{base}/jwks"),
+                    "configuration_endpoint": format!("{base}/ssf/stream"),
+                    "verification_endpoint": format!("{base}/ssf/verify"),
+                    "delivery_methods_supported": ["urn:ietf:rfc:8936"],
+                }));
+            }
+            if req.path == "/jwks" {
+                return json_body(200, json!({"keys": [jwk.clone()]}));
+            }
+            if req.path == "/ssf/stream" && req.method == "GET" {
+                return json_body(200, json!([]));
+            }
+            if req.path == "/ssf/stream" && req.method == "POST" {
+                let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                return json_body(201, json!({
+                    "stream_id": "s1", "iss": base, "aud": "my-app",
+                    "delivery": {"method": "urn:ietf:rfc:8936", "endpoint_url": format!("{base}/ssf/poll/s1")},
+                    "events_requested": body.get("events_requested").cloned().unwrap_or(json!([])),
+                    "events_delivered": body.get("events_requested").cloned().unwrap_or(json!([])),
+                }));
+            }
+            if req.path == "/ssf/verify" && req.method == "POST" {
+                let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                let state = body.get("state").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let jti = b64url(&random(16));
+                let event_type = "https://schemas.openid.net/secevent/ssf/event-type/verification";
+                let iat = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let token = sign_set(key, &json!({
+                    "iss": base, "aud": "my-app", "jti": jti, "iat": iat,
+                    "events": { event_type: { "state": state } },
+                }));
+                queue.lock().unwrap().insert(jti, token);
+                return text(204, "application/json", "");
+            }
+            if req.path.starts_with("/ssf/poll/") {
+                let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                let mut guard = queue.lock().unwrap();
+                if let Some(ack) = body.get("ack").and_then(|v| v.as_array()) {
+                    for item in ack {
+                        if let Some(jti) = item.as_str() { guard.remove(jti); }
+                    }
+                }
+                let sets: Map<String, Value> = guard.iter().map(|(jti, token)| (jti.clone(), json!(token))).collect();
+                return json_body(200, json!({"sets": sets, "moreAvailable": false}));
+            }
+            json_body(404, json!({"err": "not found"}))
         }
     }
 }

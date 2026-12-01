@@ -9,6 +9,8 @@
   "wantAssertionsEncrypted": true,
   "ssf": {
     "transmitter": "https://localhost:8081",
-    "pollIntervalMs": 3000
+    "pollIntervalMs": 3000,
+    "clientCertificate": "generated/ssf-client.crt",
+    "clientKey": "generated/ssf-client.key"
   }
 }
