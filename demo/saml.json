@@ -1,5 +1,5 @@
 {
-  "entityId": "http://localhost:3000/saml/metadata",
+  "entityId": "saml2-sp-rust-demo",
   "acsUrl": "http://localhost:3000/saml/acs",
   "privateKey": "file:generated/sp.key",
   "certificate": "file:generated/sp.crt",
