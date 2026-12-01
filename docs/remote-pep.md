@@ -289,7 +289,7 @@ docker compose up --build
 
 Run it again against the same iya-sts to switch the mode: the account and the key are kept, and so is a policy an administrator wrote, and the PEP is bound again. Against a new iya-sts the kept key is certified there. `GET /live-status` shows the PEP's `status()` under `pep`. The image copies `demo/saml.json` in when it is built, so rebuild after the script writes the section (`docker compose up --build`); Compose mounts `demo/generated` read-only, which holds the PEP's key.
 
-The signed-in page has three tabs: **Session**, **CAEP & RISC events** and **Policy enforcement** (`/?tab=pep`), the last showing the embedded PEP's `status()` as four collapsible panes (Decisions, Cached policy, The PEP, Control plane) and a **Try it** pane linking `/orders/42` and `/attribute-protected`, redrawn every 2 s by `demo/public/pep.js` from `GET /pep-status.html`, which keeps a pane you closed closed; `GET /pep-status` is the same as JSON. Both need a sign-in and carry nothing secret. Without a `pep` section the tab says there is no embedded PEP.
+The signed-in page has three tabs: **Identity**, **CAEP & RISC events** (**Ask for a verification event**), and **Policy enforcement** (`/?tab=pep`), the last showing the embedded PEP's `status()` as four collapsible panes (Decisions, Cached policy, The PEP, Control plane) and a **Try it** pane linking `/orders/42` and `/attribute-protected`, redrawn every 2 s by `demo/public/pep.js` from `GET /pep-status.html`, which keeps a pane you closed closed; `GET /pep-status` is the same as JSON. Both need a sign-in and carry nothing secret. Without a `pep` section the tab says there is no embedded PEP.
 
 ## See also
 
