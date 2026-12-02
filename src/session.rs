@@ -76,6 +76,37 @@ impl MemorySessionIndex {
         drop_locked(&mut state, local_id);
     }
 
+    /// Removes `local_id` and answers its record, if it was tracked.
+    pub fn take(&self, local_id: &str) -> Option<SessionRecord> {
+        let mut state = self.sessions.lock().expect("sessions");
+        let found = state.sessions.get(local_id).cloned();
+        drop_locked(&mut state, local_id);
+        found
+    }
+
+    /// Whether `local_id` is tracked and has not expired.
+    pub fn contains(&self, local_id: &str) -> bool {
+        let state = self.sessions.lock().expect("sessions");
+        state.sessions.get(local_id).is_some_and(|s| s.expires_at_ms.map_or(true, |t| t > now_ms()))
+    }
+
+    /// The record for `local_id`, if it is tracked and has not expired.
+    pub fn get(&self, local_id: &str) -> Option<SessionRecord> {
+        let state = self.sessions.lock().expect("sessions");
+        state.sessions.get(local_id).filter(|s| s.expires_at_ms.map_or(true, |t| t > now_ms())).cloned()
+    }
+
+    /// The number of tracked records, expired ones included until a lookup
+    /// or an insert drops them.
+    pub fn len(&self) -> usize {
+        self.sessions.lock().expect("sessions").sessions.len()
+    }
+
+    /// Whether nothing is tracked.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn by_person(&self, person: &str) -> Vec<String> {
         self.find(|session| session.person == person)
     }
@@ -114,6 +145,18 @@ impl MemorySessionIndex {
 fn drop_locked(state: &mut IndexState, local_id: &str) {
     state.sessions.remove(local_id);
     state.order.retain(|id| id != local_id);
+}
+
+/// Whether `record` is the one `tracked_from` made for `login`: the same IdP
+/// session and the same email address, and a person that is the first value
+/// of one of the login's attributes (the subject attribute is the receiver's
+/// choice, so any attribute may hold it; a login without it has no person).
+pub(crate) fn record_is_for(record: &SessionRecord, login: &SamlLogin) -> bool {
+    let fresh = tracked_from(&record.local_id, login, DEFAULT_SUBJECT_ATTRIBUTE, None);
+    if record.idp_session != fresh.idp_session || record.email != fresh.email.to_ascii_lowercase() {
+        return false;
+    }
+    record.person.is_empty() || login.attributes.values().any(|values| values.first() == Some(&record.person))
 }
 
 /// The index record for a SAML login.

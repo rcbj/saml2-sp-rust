@@ -1,5 +1,5 @@
 {
-  "entityId": "http://localhost:3000/saml/metadata",
+  "entityId": "saml2-sp-rust-demo",
   "acsUrl": "http://localhost:3000/saml/acs",
   "privateKey": "file:generated/sp.key",
   "certificate": "file:generated/sp.crt",
@@ -9,6 +9,8 @@
   "wantAssertionsEncrypted": true,
   "ssf": {
     "transmitter": "https://localhost:8081",
-    "pollIntervalMs": 3000
+    "pollIntervalMs": 3000,
+    "clientCertificate": "generated/ssf-client.crt",
+    "clientKey": "generated/ssf-client.key"
   }
 }

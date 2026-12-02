@@ -12,8 +12,7 @@ use std::time::Duration;
 use aes_gcm::aead::Aead;
 use base64::Engine as _;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::Rng;
 use rsa::oaep::Oaep;
 use rsa::pkcs1v15::Pkcs1v15Sign;
 use rsa::traits::PublicKeyParts;
@@ -49,8 +48,8 @@ fn keys() -> &'static Keys {
     KEYS.get_or_init(|| Keys {
         sp: create_self_signed_key_pair("sp.test", 30, 2048).expect("sp key"),
         idp: create_self_signed_key_pair("idp.test", 30, 2048).expect("idp key"),
-        tx: RsaPrivateKey::new(&mut OsRng, 2048).expect("tx key"),
-        other: RsaPrivateKey::new(&mut OsRng, 2048).expect("other key"),
+        tx: RsaPrivateKey::new(&mut rand::rng(), 2048).expect("tx key"),
+        other: RsaPrivateKey::new(&mut rand::rng(), 2048).expect("other key"),
     })
 }
 
@@ -191,10 +190,10 @@ pub fn encrypt_assertion(assertion: &str, cipher_name: &str, transport: &str, wr
     let wrapper = if wrapper.is_empty() { "EncryptedAssertion" } else { wrapper };
     let key_len = if cipher_name == "aes-256-gcm" { 32 } else { 16 };
     let mut content_key = vec![0u8; key_len];
-    OsRng.fill_bytes(&mut content_key);
+    rand::rng().fill_bytes(&mut content_key);
     let (blob, alg) = if cipher_name == "aes-256-gcm" {
         let mut iv = [0u8; 12];
-        OsRng.fill_bytes(&mut iv);
+        rand::rng().fill_bytes(&mut iv);
         let cipher = Aes256Gcm::new_from_slice(&content_key).expect("gcm");
         let sealed = cipher.encrypt(&Nonce::from(iv), assertion.as_bytes()).expect("seal");
         let mut blob = iv.to_vec();
@@ -202,7 +201,7 @@ pub fn encrypt_assertion(assertion: &str, cipher_name: &str, transport: &str, wr
         (blob, "http://www.w3.org/2009/xmlenc11#aes256-gcm")
     } else {
         let mut iv = [0u8; 16];
-        OsRng.fill_bytes(&mut iv);
+        rand::rng().fill_bytes(&mut iv);
         let mut buf = vec![0u8; assertion.len() + 16];
         buf[..assertion.len()].copy_from_slice(assertion.as_bytes());
         use cipher::{BlockModeEncrypt, KeyIvInit};
@@ -214,9 +213,9 @@ pub fn encrypt_assertion(assertion: &str, cipher_name: &str, transport: &str, wr
     };
     let public = RsaPublicKey::from(&sp_key().private_key);
     let wrapped = if transport == "mgf1p" {
-        public.encrypt(&mut OsRng, Oaep::new::<sha1::Sha1>(), &content_key).expect("oaep")
+        public.encrypt(&mut rand::rng(), Oaep::<sha1::Sha1>::new(), &content_key).expect("oaep")
     } else {
-        public.encrypt(&mut OsRng, Oaep::new::<Sha256>(), &content_key).expect("oaep256")
+        public.encrypt(&mut rand::rng(), Oaep::<Sha256>::new(), &content_key).expect("oaep256")
     };
     let key_method = if transport == "mgf1p" {
         "<xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"/>".to_string()
@@ -246,11 +245,18 @@ pub fn artifact_for(entity: &str) -> String {
     out[1] = 4;
     let sum = Sha1::digest(entity.as_bytes());
     out[4..24].copy_from_slice(&sum);
-    OsRng.fill_bytes(&mut out[24..]);
+    rand::rng().fill_bytes(&mut out[24..]);
     b64_standard(&out)
 }
 
-pub struct HttpRequest { pub method: String, pub path: String, pub body: Vec<u8> }
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub body: Vec<u8>,
+    /// Lower-cased names. The stub PDP (`pep_test.rs`) reads `authorization`.
+    #[cfg_attr(not(feature = "pep"), allow(dead_code))]
+    pub headers: HashMap<String, String>,
+}
 
 pub struct TestServer {
     pub url: String,
@@ -297,9 +303,13 @@ fn read_http(stream: &mut TcpStream) -> Option<HttpRequest> {
     let header = String::from_utf8_lossy(&buf[..header_end]).to_string();
     let mut body = buf[header_end + 4..].to_vec();
     let mut length = 0usize;
+    let mut headers = HashMap::new();
     for line in header.lines() {
         if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             length = rest.trim().parse().unwrap_or(0);
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
     while body.len() < length {
@@ -311,7 +321,7 @@ fn read_http(stream: &mut TcpStream) -> Option<HttpRequest> {
     let mut parts = header.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/").to_string();
-    Some(HttpRequest { method, path, body })
+    Some(HttpRequest { method, path, body, headers })
 }
 
 fn write_http(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
@@ -396,8 +406,8 @@ pub fn jwk_of(key: &RsaPrivateKey, kid: &str) -> Map<String, Value> {
     let public = RsaPublicKey::from(key);
     let mut out = Map::new();
     out.insert("kty".into(), json!("RSA"));
-    out.insert("n".into(), json!(b64url(&public.n().to_bytes_be())));
-    out.insert("e".into(), json!(b64url(&public.e().to_bytes_be())));
+    out.insert("n".into(), json!(b64url(&public.n().to_be_bytes_trimmed_vartime())));
+    out.insert("e".into(), json!(b64url(&public.e().to_be_bytes_trimmed_vartime())));
     out.insert("kid".into(), json!(kid));
     out.insert("alg".into(), json!("RS256"));
     out.insert("use".into(), json!("sig"));
