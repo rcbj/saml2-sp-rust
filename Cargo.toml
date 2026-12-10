@@ -33,7 +33,12 @@ sha1 = "0.11"
 sha2 = "0.11"
 time = "0.3"
 ua-cryptography-xml-c14n = "0.1"
-ureq = { version = "3", default-features = false, features = ["native-tls"] }
+# No TLS feature: src/http.rs wraps its own native-tls connector (the
+# platform's roots plus idpCa, TLS 1.2 at least, the client certificate),
+# which ureq 3's native-tls support cannot express. That wrapper uses ureq's
+# `unversioned` transport API, so a ureq minor release may need it adjusted.
+ureq = { version = "3.5", default-features = false }
+url = "2"
 x509-parser = "0.18"
 # The embedded iya-sts PEP (the `pep` feature; iya-sts#1206).
 iya-pep = { version = "0.1.0", optional = true }
