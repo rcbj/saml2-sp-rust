@@ -311,7 +311,7 @@ impl<In: Transport> Connector<In> for NativeTls {
 
 struct NativeTlsTransport {
     buffers: LazyBuffers,
-    stream: native_tls::TlsStream<ErrorCapture<TransportAdapter>>,
+    stream: native_tls::TlsStream<ErrorCapture>,
 }
 
 impl fmt::Debug for NativeTlsTransport {
