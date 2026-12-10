@@ -58,13 +58,13 @@ SP_CERT_CN = "saml2-sp-rust demo SP"
 # ssf block as clientCertificate / clientKey. Separate from the SAML signing/encryption key.
 SSF_CLIENT_KEY = "generated/ssf-client.key"
 SSF_CLIENT_CERT = "generated/ssf-client.crt"
-SSF_CLIENT_LABEL = "saml2-sp demo SSF"
+SSF_CLIENT_LABEL = "saml2-sp-rust demo SSF"
 # SHA-256 fingerprints of SP certificates --new-sp-keys replaced: their old trust anchors and
 # stored copies are taken off iya-sts once the realm-issued certificate is in place.
 RETIRED_SP_CERTS = "generated/retired-sp-certificates.txt"
 
 PEP_MODES = ("central", "local")
-PEP_NAME = "pep-saml-demo"
+PEP_NAME = "pep-saml2-sp-rust-demo"
 PEP_KEY = "generated/pep-key.pem"
 PEP_GROUP = "remote-peps"
 PEP_EVENT = "urn:iya:sts:secevent:event-type:pep-policies-changed"
@@ -149,7 +149,7 @@ def usage() -> str:
                   account, a key of its own in generated/pep-key.pem (0600), its certificate and
                   binding, the catalogue row, the demo application's own policy (enforced), and the
                   `pep` section in the configuration. Safe to run again; the mode is switched.
-  --pep-name      The PEP's service account (default: pep-saml-demo).
+  --pep-name      The PEP's service account (default: pep-saml2-sp-rust-demo).
   --new-sp-keys   Replace the SP key pair (signing and encryption) with a new one named
                   CN=saml2-sp-rust demo SP, O=saml2-sp, URI:<entityID>, and register the new
                   metadata. The old certificate's fingerprint is kept in
@@ -397,7 +397,7 @@ def idp_metadata_url(base: str, entity_id: str) -> str:
 def plan_for(files: DemoFiles, base: str, test_user: str, sp_metadata_xml: str) -> list[dict]:
     calls = [
         {"method": "POST", "path": f"{base}/admin-api/applications/create", "why": f"register {files.entity_id} from its metadata",
-         "body": {"identifier": files.entity_id, "name": "saml2-sp demo", "protocols": ["saml2"], "fields": {"samlSpMetadata": sp_metadata_xml}}},
+         "body": {"identifier": files.entity_id, "name": "saml2-sp-rust demo", "protocols": ["saml2"], "fields": {"samlSpMetadata": sp_metadata_xml}}},
         {"method": "POST", "path": f"{base}/admin-api/saml2/upload-metadata", "why": "(only if it already exists) consume the metadata again",
          "body": {"sp": files.entity_id, "family": "saml2", "document": sp_metadata_xml}},
         {"method": "GET", "path": idp_metadata_url(base, files.entity_id), "body": None, "why": f"fetch the IdP metadata into {files.idp_metadata}"},
