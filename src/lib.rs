@@ -46,6 +46,8 @@ mod support;
 #[cfg(test)]
 mod sig_interop_test;
 #[cfg(test)]
+mod redirect_sigalg_test;
+#[cfg(test)]
 mod sp_test;
 #[cfg(test)]
 mod ssf_test;
