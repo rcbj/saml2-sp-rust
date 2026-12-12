@@ -22,14 +22,17 @@ mod receiver;
 mod replay;
 mod response;
 mod session;
+mod sigalg;
 mod xml;
+mod xmlsigalg;
 
 pub use bindings::post_form_html;
 pub use config::{resolve_config, Config};
 pub use error::{SamlError, SamlStatus};
 pub use events::{caep_events, default_ending_events, default_events_requested, event, risc_events, subject_of};
 pub use http::TlsOptions;
-pub use jws::verify_compact_jws;
+pub use jws::{verify_compact_jws, JWS_ALGORITHMS};
+pub use xmlsigalg::XML_METHODS;
 pub use keys::{create_self_signed_key_pair, create_self_signed_key_pair_for, service_provider_subject, CertificateSubject, KeyMaterial};
 pub use metadata::{metadata_document, read_idp_metadata, IdpMetadata};
 pub use provider::{AcsBody, LoginOptions, LoginRequest, ServiceProvider};
@@ -40,6 +43,8 @@ pub use session::{tracked_from, MemorySessionIndex, SessionRecord, DEFAULT_SUBJE
 
 #[cfg(test)]
 mod support;
+#[cfg(test)]
+mod sig_interop_test;
 #[cfg(test)]
 mod sp_test;
 #[cfg(test)]
