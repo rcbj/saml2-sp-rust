@@ -9,10 +9,11 @@ use ua_cryptography_xml_c14n::{canonicalize, Algorithm, DocumentText};
 
 use crate::bindings::sha256;
 use crate::error::{err, SamlError};
-use crate::keys::{b64_decode, b64_standard, certificate_pem, pem_body, public_from_cert};
+use crate::keys::{b64_decode, b64_standard, certificate_pem, pem_body};
+use crate::xmlsigalg::{self, XmlKey};
 use crate::xml::{
     escape_xml, has_doctype, or_none, or_nothing, Elem, C14N10, C14N10_COMMENTS, DIGEST_256, DIGEST_384, DIGEST_512,
-    ENVELOPED, EXC_C14N, EXC_C14N_COMMENTS, NS_DSIG, NS_SAML, RSA_SHA256, RSA_SHA384, RSA_SHA512,
+    ENVELOPED, EXC_C14N, EXC_C14N_COMMENTS, NS_DSIG, NS_SAML, RSA_SHA256,
 };
 
 pub(crate) fn parse_tree(text: &str, what: &str) -> Result<Elem, SamlError> {
@@ -105,15 +106,6 @@ fn digest_bytes(alg: &str, data: &[u8]) -> Result<Vec<u8>, SamlError> {
     })
 }
 
-fn sig_hash(alg: &str, data: &[u8]) -> Result<Vec<u8>, SamlError> {
-    Ok(match alg {
-        RSA_SHA256 => Sha256::digest(data).to_vec(),
-        RSA_SHA384 => Sha384::digest(data).to_vec(),
-        RSA_SHA512 => Sha512::digest(data).to_vec(),
-        _ => return Err(err("signature", "refused signature algorithm")),
-    })
-}
-
 /// Verifies the enveloped signature of the element with `element_id`.
 /// `Ok(None)` means the element is not signed. `Ok(Some(xml))` is its exclusive
 /// canonical form with that signature removed, so a nested signature remains.
@@ -144,8 +136,8 @@ pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], w
         return Err(err("signature", format!("{what}'s signature uses the canonicalization {}, which is refused", or_none(&c14n_method))));
     }
     let sig_alg = algorithm_of(signed_info, "SignatureMethod");
-    if !matches!(sig_alg.as_str(), RSA_SHA256 | RSA_SHA384 | RSA_SHA512) {
-        return Err(err("signature", format!("{what}'s signature uses {}, which is refused (SHA-1 and non-RSA algorithms are not accepted)", or_none(&sig_alg))));
+    if !xmlsigalg::is_method(&sig_alg) {
+        return Err(err("signature", format!("{what}'s signature uses {}, which is refused (accepted: {}; SHA-1 is not)", or_none(&sig_alg), xmlsigalg::XML_METHOD_NAMES)));
     }
     let refs = direct_children(signed_info, NS_DSIG, "Reference");
     if refs.len() != 1 {
@@ -165,11 +157,11 @@ pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], w
         transforms = direct_children(transforms_el, NS_DSIG, "Transform");
     }
     let mut saw_enveloped = false;
-    let mut final_alg = String::new();
+    // XMLDSig 4.4.3.2: with no canonicalization Transform (none at all, or only
+    // enveloped-signature, as iya-sts's ECDSA signatures list), the node-set is
+    // serialized with inclusive Canonical XML 1.0.
+    let mut final_alg = C14N10.to_string();
     let mut prefixes = Vec::new();
-    if transforms.is_empty() {
-        final_alg = C14N10.to_string();
-    }
     for transform in &transforms {
         let alg = transform.attribute("Algorithm").unwrap_or("");
         if alg == ENVELOPED {
@@ -203,17 +195,10 @@ pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], w
     let signature_value = direct_children(signature, NS_DSIG, "SignatureValue");
     let sig_bytes = b64_decode(signature_value.first().map(|n| compact_text(*n)).unwrap_or_default().as_str())
         .map_err(|_| err("signature", format!("{what}'s signature does not verify against the identity provider's certificate: the signature value is not base64")))?;
-    let digest = sig_hash(&sig_alg, &signed_bytes)?;
     let mut verified = false;
     for der in certs {
-        let Ok(public) = public_from_cert(der) else { continue };
-        let ok = match sig_alg.as_str() {
-            RSA_SHA256 => public.verify(Pkcs1v15Sign::new::<Sha256>(), &digest, &sig_bytes).is_ok(),
-            RSA_SHA384 => public.verify(Pkcs1v15Sign::new::<Sha384>(), &digest, &sig_bytes).is_ok(),
-            RSA_SHA512 => public.verify(Pkcs1v15Sign::new::<Sha512>(), &digest, &sig_bytes).is_ok(),
-            _ => false,
-        };
-        if ok {
+        let Some(key) = XmlKey::from_certificate(der) else { continue };
+        if xmlsigalg::verify(&key, &sig_alg, &signed_bytes, &sig_bytes) {
             verified = true;
             break;
         }

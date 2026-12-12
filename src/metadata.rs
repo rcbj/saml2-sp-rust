@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::canon::parse_tree;
 use crate::config::Config;
 use crate::error::{err, SamlError};
-use crate::keys::{load_certificate_der, pem_body, public_from_cert, certificate_pem};
+use crate::keys::{load_certificate_der, pem_body, certificate_pem};
 use crate::xml::{
     descendants, escape_xml, kids, Elem, BINDING_ARTIFACT, BINDING_POST, BINDING_REDIRECT, BINDING_SOAP, NS_DSIG, NS_MD,
     NS_SAMLP,
@@ -43,7 +43,9 @@ fn certificates_of(role: &Elem, use_name: &str) -> Result<Vec<Vec<u8>>, SamlErro
             }
             let pem = to_pem(first[0].text.trim());
             let der = load_certificate_der(&pem).map_err(|e| err("metadata", format!("a {use_name} certificate in the identity provider's metadata cannot be read: {}", e.message)))?;
-            public_from_cert(&der).map_err(|e| err("metadata", format!("a {use_name} certificate in the identity provider's metadata cannot be read: {}", e.message)))?;
+            if crate::xmlsigalg::XmlKey::from_certificate(&der).is_none() {
+                return Err(err("metadata", format!("a {use_name} certificate in the identity provider's metadata cannot be read: its key is not RSA, EC P-256/P-384/P-521, ML-DSA or SLH-DSA")));
+            }
             out.push(der);
         }
     }

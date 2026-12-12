@@ -64,3 +64,17 @@ With an `ssf` block and without `"signals": false`, the demo starts one poll rec
 ## Notes another agent kept about this repository
 
 On rcbj's workstation the Grok agent records what it learns about this repository outside the repository: topic files under `~/.grok/memory-v2/` (the iya-sts and id-proto-debugger workspaces hold most of the library and iya-pep notes) and the full text of its sessions in `~/.grok/sessions/session_search.sqlite` (table `session_docs`). Before deciding something was never recorded, search them: `grep -ril TERM ~/.grok/memory-v2/workspaces/*/topics ~/.grok/memory-v2/global/topics`. They may be out of date; check what they say against this repository.
+
+## Signature algorithms (#64)
+
+`src/sigalg.rs` (JWS) and `src/xmlsigalg.rs` (XML SignatureMethods and the certificate's key) verify every algorithm iya-sts signs with. They are shared word for word with wsfed-caep-rust; `sigalg.rs` is also shared with gnap-caep-risc-rust and oidc-caep-risc-rust. Change them together.
+- `canon::verify_signed_id` accepts `XML_METHODS` by exact URI: rsa-sha256/384/512, ecdsa-sha256/384, and `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44|65|87|slh-dsa-sha2-128s` (draft-eastlake-rfc9231bis-xmlsec-uris-11). ECDSA is raw `r || s` (DER accepted). ML-DSA and SLH-DSA are pure, with an empty context.
+- The key comes from `XmlKey::from_certificate`: RSA, EC P-256/384/521, ML-DSA (RFC 9881 OIDs) or SLH-DSA (RFC 9909). Metadata refuses any other key.
+- With only enveloped-signature listed, the reference is now inclusive C14N 1.0. Before, it was an error: an empty algorithm. Without any Transform it already was inclusive.
+- iya-sts's ECDSA XML signatures omit exc-c14n. An ECDSA assertion inside a Response therefore fails its digest. `an_ecdsa_assertion_inside_a_response_is_canonicalized_inclusively` holds this. Do not "fix" it by assuming exclusive.
+- HTTP-Redirect query signatures (`bindings.rs`) stay RSA-only: no vector covers another SigAlg.
+- `verify_compact_jws` verifies `JWS_ALGORITHMS` (= `sigalg::JWS_ASYMMETRIC`). Before, it listed ES512 but had no P-521 key, and Ed448 was refused.
+- EdDSA is Ed25519 or Ed448 by the key's `crv`. ECDSA accepts a high `s`, because k256 alone would refuse it. RSA under 2048 bits is refused.
+- The wire formats come from `sig-interop-vectors/SPEC.md`. Never read iya-sts source: it is BUSL-1.1.
+- `src/tests/sig_interop/` holds the vectors (data only; regenerate with `sig-interop-vectors/generate.mjs`). `src/sig_interop_test.rs` requires every verdict through `verify_signed_id`, `response::validate_response` and `verify_compact_jws`. In `validate_response`, the Response vectors and the exclusive-c14n assertions wrapped in an unsigned Response pass the signature, and a later claims check refuses them. It also requires a passing vector for each listed method and algorithm.
+- Crates: `ml-dsa` 0.1.3, `slh-dsa` 0.2.0, `k256`/`p521` 0.14, `shake` 0.1, `signature` 3, and `ed448-goldilocks` pinned `=0.14.0-pre.15`. That is a pre-release, but it is the only Ed448 crate on the signature 3 generation.
