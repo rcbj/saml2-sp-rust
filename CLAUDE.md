@@ -8,7 +8,7 @@ Rust service provider for SAML 2.0 Web Browser SSO, plus a Shared Signals poll r
 
 `signals` omitted or `true` keeps the receiver available and is omitted from the resolved configuration. `false` does not start a receiver and does not require transmitter metadata, and the resolved configuration includes `signals: false`. A non-boolean fails with `signals must be true or false`. The flag does not change the AuthnRequest: SAML does not send OAuth scopes.
 
-Request bindings are `redirect` and `post`. Response bindings are `post`, `redirect`, and `artifact`. Artifact resolution is a signed SOAP `ArtifactResolve`. HTTP-Redirect query signatures use RSA-SHA256 (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`). Success is `urn:oasis:names:tc:SAML:2.0:status:Success`. `saml2-sp generate-keys` writes a self-signed RSA certificate named `CN=<--cn, default "saml2-sp service provider">, O=saml2-sp` with the entityID (`--entity-id`, else the configuration's) as a subjectAltName URI (`service_provider_subject()`, `create_self_signed_key_pair_for()`; owner: never a bare host like the old `CN=localhost`); the install script passes `--cn "saml2-sp-rust demo SP"`.
+Request bindings are `redirect` and `post`. Response bindings are `post`, `redirect`, and `artifact`. Artifact resolution is a signed SOAP `ArtifactResolve`. The SP signs its HTTP-Redirect queries with RSA-SHA256; what it verifies is in README.md's Signature algorithms section. Success is `urn:oasis:names:tc:SAML:2.0:status:Success`. `saml2-sp generate-keys` writes a self-signed RSA certificate named `CN=<--cn, default "saml2-sp service provider">, O=saml2-sp` with the entityID (`--entity-id`, else the configuration's) as a subjectAltName URI (`service_provider_subject()`, `create_self_signed_key_pair_for()`; owner: never a bare host like the old `CN=localhost`); the install script passes `--cn "saml2-sp-rust demo SP"`.
 
 ## Tests
 
@@ -67,14 +67,11 @@ On rcbj's workstation the Grok agent records what it learns about this repositor
 
 ## Signature algorithms (#64)
 
-`src/sigalg.rs` (JWS) and `src/xmlsigalg.rs` (XML SignatureMethods and the certificate's key) verify every algorithm iya-sts signs with. They are shared word for word with wsfed-caep-rust; `sigalg.rs` is also shared with gnap-caep-risc-rust and oidc-caep-risc-rust. Change them together.
-- `canon::verify_signed_id` accepts `XML_METHODS` by exact URI: rsa-sha256/384/512, ecdsa-sha256/384, and `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44|65|87|slh-dsa-sha2-128s` (draft-eastlake-rfc9231bis-xmlsec-uris-11). ECDSA is raw `r || s` (DER accepted). ML-DSA and SLH-DSA are pure, with an empty context.
-- The key comes from `XmlKey::from_certificate`: RSA, EC P-256/384/521, ML-DSA (RFC 9881 OIDs) or SLH-DSA (RFC 9909). Metadata refuses any other key.
-- With only enveloped-signature listed, the reference is now inclusive C14N 1.0. Before, it was an error: an empty algorithm. Without any Transform it already was inclusive.
-- iya-sts's ECDSA XML signatures omit exc-c14n. An ECDSA assertion inside a Response therefore fails its digest. `an_ecdsa_assertion_inside_a_response_is_canonicalized_inclusively` holds this. Do not "fix" it by assuming exclusive.
-- HTTP-Redirect query signatures (`bindings.rs`) stay RSA-only: no vector covers another SigAlg.
-- `verify_compact_jws` verifies `JWS_ALGORITHMS` (= `sigalg::JWS_ASYMMETRIC`). Before, it listed ES512 but had no P-521 key, and Ed448 was refused.
-- EdDSA is Ed25519 or Ed448 by the key's `crv`. ECDSA accepts a high `s`, because k256 alone would refuse it. RSA under 2048 bits is refused.
+README.md's [Signature algorithms](README.md#signature-algorithms) section is the one list of what this library verifies (every JWS `alg`, every XML SignatureMethod URI, certificate key types, the HTTP-Redirect binding's RSA-only `SigAlg`, runtime); keep it equal to `sigalg::JWS_ASYMMETRIC` and `xmlsigalg::XML_METHODS`, and do not repeat the list elsewhere. `src/sig_interop_test.rs` holds it: every vector in `src/tests/sig_interop/` (data only; regenerate with `sig-interop-vectors/generate.mjs`) must get its verdict through `verify_signed_id`, `response::validate_response` and `verify_compact_jws`, and every listed algorithm needs a passing vector.
+- `src/sigalg.rs` and `src/xmlsigalg.rs` are shared word for word with wsfed-caep-rust; `sigalg.rs` also with gnap-caep-risc-rust and oidc-caep-risc-rust. Change them together.
 - The wire formats come from `sig-interop-vectors/SPEC.md`. Never read iya-sts source: it is BUSL-1.1.
-- `src/tests/sig_interop/` holds the vectors (data only; regenerate with `sig-interop-vectors/generate.mjs`). `src/sig_interop_test.rs` requires every verdict through `verify_signed_id`, `response::validate_response` and `verify_compact_jws`. In `validate_response`, the Response vectors and the exclusive-c14n assertions wrapped in an unsigned Response pass the signature, and a later claims check refuses them. It also requires a passing vector for each listed method and algorithm.
-- Crates: `ml-dsa` 0.1.3, `slh-dsa` 0.2.0, `k256`/`p521` 0.14, `shake` 0.1, `signature` 3, and `ed448-goldilocks` pinned `=0.14.0-pre.15`. That is a pre-release, but it is the only Ed448 crate on the signature 3 generation.
+- rcbj/iya-sts#2692: iya-sts's ECDSA XML signatures omit exc-c14n, so an ECDSA assertion inside a Response fails its digest under the inclusive C14N 1.0 default. `an_ecdsa_assertion_inside_a_response_is_canonicalized_inclusively` holds this. Do not "fix" it by assuming exclusive.
+- HTTP-Redirect query signatures (`bindings.rs`) stay RSA-only because no vector covers another SigAlg; that path does not apply `sigalg::RSA_MIN_BITS`.
+- In `validate_response`, the Response vectors and the exclusive-c14n assertions wrapped in an unsigned Response pass the signature, and a later claims check refuses them.
+- `ed448-goldilocks` is pinned `=0.14.0-pre.15`: a pre-release, but the only Ed448 crate on the signature 3 generation. ECDSA accepts a high `s`, because k256 alone would refuse it.
+
