@@ -11,8 +11,9 @@ use rsa::RsaPrivateKey;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::error::{err, SamlError};
-use crate::keys::{b64_decode, b64_standard, public_from_cert};
+use crate::keys::{b64_decode, b64_standard};
 use crate::xml::{escape_xml, RSA_SHA256, RSA_SHA384, RSA_SHA512};
+use crate::xmlsigalg::{self, XmlKey};
 
 const MAX_INFLATED: usize = 1024 * 1024;
 
@@ -90,15 +91,6 @@ pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {
     Sha256::digest(data).to_vec()
 }
 
-fn hash_of(alg: &str, data: &[u8]) -> Result<Vec<u8>, SamlError> {
-    Ok(match alg {
-        RSA_SHA256 => Sha256::digest(data).to_vec(),
-        RSA_SHA384 => Sha384::digest(data).to_vec(),
-        RSA_SHA512 => Sha512::digest(data).to_vec(),
-        _ => return Err(err("signature", format!("the query is signed with {alg}, which is refused"))),
-    })
-}
-
 fn sign_pkcs1(key: &RsaPrivateKey, alg: &str, digest: &[u8]) -> Result<Vec<u8>, SamlError> {
     let signed = match alg {
         RSA_SHA256 => key.sign(Pkcs1v15Sign::new::<Sha256>(), digest),
@@ -107,15 +99,6 @@ fn sign_pkcs1(key: &RsaPrivateKey, alg: &str, digest: &[u8]) -> Result<Vec<u8>, 
         _ => return Err(err("signature", format!("the query is signed with {alg}, which is refused"))),
     };
     signed.map_err(|e| err("signature", format!("the query string could not be signed: {e}")))
-}
-
-fn verify_pkcs1(public: &rsa::RsaPublicKey, alg: &str, digest: &[u8], sig: &[u8]) -> bool {
-    match alg {
-        RSA_SHA256 => public.verify(Pkcs1v15Sign::new::<Sha256>(), digest, sig).is_ok(),
-        RSA_SHA384 => public.verify(Pkcs1v15Sign::new::<Sha384>(), digest, sig).is_ok(),
-        RSA_SHA512 => public.verify(Pkcs1v15Sign::new::<Sha512>(), digest, sig).is_ok(),
-        _ => false,
-    }
 }
 
 pub(crate) fn redirect_query(param: &str, xml: &str, relay_state: Option<&str>, key: &RsaPrivateKey) -> Result<String, SamlError> {
@@ -175,9 +158,10 @@ pub(crate) fn read_redirect(raw_query: &str, param: &str, certs: &[Vec<u8>]) -> 
         return Ok(RedirectMessage { xml, relay_state: relay, signed: false });
     };
     let sig_alg = uri_unescape(&get("SigAlg").unwrap_or_default())?;
-    if !matches!(sig_alg.as_str(), RSA_SHA256 | RSA_SHA384 | RSA_SHA512) {
+    // The same SignatureMethod set as XML signatures (xmlsigalg::XML_METHODS).
+    if !xmlsigalg::is_method(&sig_alg) {
         let shown = if sig_alg.is_empty() { "(no SigAlg)".to_string() } else { sig_alg };
-        return Err(err("signature", format!("the query is signed with {shown}, which is refused")));
+        return Err(err("signature", format!("the query is signed with {shown}, which is refused (accepted: {}; SHA-1 is not)", xmlsigalg::XML_METHOD_NAMES)));
     }
     let mut signed_parts = vec![format!("{param}={message}")];
     if let Some(raw_relay) = get("RelayState") {
@@ -187,10 +171,13 @@ pub(crate) fn read_redirect(raw_query: &str, param: &str, certs: &[Vec<u8>]) -> 
     let data = signed_parts.join("&");
     let sig_text = uri_unescape(&signature_raw).map_err(|_| err("signature", "the query string signature does not verify against the identity provider's certificate"))?;
     let sig_bytes = b64_decode(&sig_text).map_err(|_| err("signature", "the query string signature does not verify against the identity provider's certificate"))?;
-    let digest = hash_of(&sig_alg, data.as_bytes())?;
+    // The XML signature check's dispatch: the key must be of the method's
+    // type (and ML-DSA / SLH-DSA parameter set), RSA at least
+    // sigalg::RSA_MIN_BITS, ECDSA raw r || s or DER. Only the identity
+    // provider's configured certificates are tried.
     for der in certs {
-        let Ok(public) = public_from_cert(der) else { continue };
-        if verify_pkcs1(&public, &sig_alg, &digest, &sig_bytes) {
+        let Some(key) = XmlKey::from_certificate(der) else { continue };
+        if xmlsigalg::verify(&key, &sig_alg, data.as_bytes(), &sig_bytes) {
             return Ok(RedirectMessage { xml, relay_state: relay, signed: true });
         }
     }
