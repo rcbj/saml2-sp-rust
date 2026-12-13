@@ -144,6 +144,12 @@ fn subject_hint_follows_the_issuer_and_its_signature() {
     let re = regex::Regex::new(r#"</ds:Signature><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified">alice&lt;&amp;&gt;</saml:NameID></saml:Subject><samlp:NameIDPolicy"#).unwrap();
     assert!(re.is_match(&xml), "{xml}");
     assert!(xml.contains("ForceAuthn=\"true\""));
+    let passive = sp.login(&LoginOptions { is_passive: true, ..login_options() }).unwrap();
+    let passive_xml = String::from_utf8(b64_decode(field(&passive.fields, "SAMLRequest")).unwrap()).unwrap();
+    // #74: it was ` Is passive="true"`, which is not the attribute.
+    assert!(passive_xml.contains(" IsPassive=\"true\""), "{passive_xml}");
+    assert!(!passive_xml.contains("Is passive"));
+    crate::canon::parse_tree(&passive_xml, "the AuthnRequest").unwrap();
     assert!(verify_ok(&xml, &sp_key().certificate_der));
     let plain = sp.login(&login_options()).unwrap();
     assert!(!plain.xml.contains("<saml:Subject>"));
@@ -287,7 +293,14 @@ fn refuses_a_doctype() {
 
 #[test]
 fn decrypts_an_encrypted_assertion() {
-    let sp = must_sp(serde_json::Map::new(), "");
+    let mut cbc_on = serde_json::Map::new();
+    cbc_on.insert("allowCbcEncryption".into(), json!(true));
+    let sp = must_sp(cbc_on, "");
+    // AES-CBC is refused unless allowCbcEncryption is true (#74).
+    let (made, _) = signed_assertion(&AssertionOpt { in_response_to: "_r".into(), ..AssertionOpt::default() });
+    let enc = encrypt_assertion(&made, "aes-128-cbc", "", "");
+    let strict = must_sp(serde_json::Map::new(), "");
+    rejects(post_acs(&strict, &response_xml(&ResponseOpt { in_response_to: "_r".into(), sign: true, assertion: enc, has_assertion: true, ..ResponseOpt::default() }), "_r", None), "decryption", "allowCbcEncryption");
     for cipher_name in ["aes-256-gcm", "aes-128-cbc"] {
         let (made, _) = signed_assertion(&AssertionOpt { in_response_to: "_r".into(), ..AssertionOpt::default() });
         let enc = encrypt_assertion(&made, cipher_name, "", "");

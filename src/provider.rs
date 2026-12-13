@@ -176,7 +176,7 @@ impl ServiceProvider {
         }
         let element_id = new_id();
         let force = if opt.force_authn { " ForceAuthn=\"true\"" } else { "" };
-        let passive = if opt.is_passive { " Is passive=\"true\"" } else { "" };
+        let passive = if opt.is_passive { " IsPassive=\"true\"" } else { "" };
         let subject = if let Some(hint) = &opt.subject_hint {
             let form = match &opt.subject_hint_format {
                 Some(format) if !format.is_empty() => format!(" Format=\"{}\"", escape_xml(format)),
@@ -205,7 +205,7 @@ impl ServiceProvider {
             escape_xml(&self.config.entity_id)
         );
         if binding == "redirect" {
-            let query = redirect_query("SAMLRequest", &xml, opt.relay_state.as_deref(), &self.config.private_key)?;
+            let query = redirect_query("SAMLRequest", &xml, opt.relay_state.as_deref(), &self.config.private_key, self.config.signature_method)?;
             let join = if destination.contains('?') { "&" } else { "?" };
             return Ok(LoginRequest {
                 id: element_id,
@@ -217,7 +217,7 @@ impl ServiceProvider {
                 html: String::new(),
             });
         }
-        let signed = sign_enveloped(&xml, &element_id, &self.config.private_key, &self.config.certificate_der)?;
+        let signed = sign_enveloped(&xml, &element_id, &self.config.private_key, self.config.signature_method, &self.config.certificate_der)?;
         let mut fields = vec![("SAMLRequest".to_string(), b64_standard(signed.as_bytes()))];
         if let Some(relay) = &opt.relay_state {
             fields.push(("RelayState".to_string(), relay.clone()));
@@ -254,7 +254,8 @@ impl ServiceProvider {
             acs_url: &self.config.acs_url,
             idp_entity_id: &self.idp.entity_id,
             idp_certificates: &self.idp.certs,
-            decryption_key: &self.config.private_key,
+            decryption_keys: &self.config.decryption_keys,
+            allow_cbc: self.config.allow_cbc_encryption,
             clock_skew_ms: self.config.clock_skew_ms,
             want_assertions_signed: self.config.want_assertions_signed,
             want_assertions_encrypted: self.config.want_assertions_encrypted,
@@ -273,6 +274,7 @@ impl ServiceProvider {
                 first_ars: &self.idp.first_ars,
                 idp_certificates: &self.idp.certs,
                 key: &self.config.private_key,
+                signature_method: self.config.signature_method,
                 certificate_der: &self.config.certificate_der,
                 tls: tls.as_ref(),
             })?;

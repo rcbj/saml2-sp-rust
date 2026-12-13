@@ -1,19 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-use rsa::pkcs1v15::Pkcs1v15Sign;
-use rsa::RsaPrivateKey;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use ua_cryptography_xml_c14n::roxmltree::{Document, Node};
 use ua_cryptography_xml_c14n::{canonicalize, Algorithm, DocumentText};
 
-use crate::bindings::sha256;
 use crate::error::{err, SamlError};
 use crate::keys::{b64_decode, b64_standard, certificate_pem, pem_body};
 use crate::xmlsigalg::{self, XmlKey};
 use crate::xml::{
     escape_xml, has_doctype, or_none, or_nothing, Elem, C14N10, C14N10_COMMENTS, DIGEST_256, DIGEST_384, DIGEST_512,
-    ENVELOPED, EXC_C14N, EXC_C14N_COMMENTS, NS_DSIG, NS_SAML, RSA_SHA256,
+    ENVELOPED, EXC_C14N, EXC_C14N_COMMENTS, NS_DSIG, NS_SAML,
 };
 
 pub(crate) fn parse_tree(text: &str, what: &str) -> Result<Elem, SamlError> {
@@ -211,15 +208,16 @@ pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], w
 }
 
 
-pub(crate) fn sign_enveloped(xml: &str, element_id: &str, key: &RsaPrivateKey, cert_der: &[u8]) -> Result<String, SamlError> {
+pub(crate) fn sign_enveloped(xml: &str, element_id: &str, key: &crate::sigsign::SigningKey, method: &str, cert_der: &[u8]) -> Result<String, SamlError> {
     let text = DocumentText::decode(xml.as_bytes()).map_err(|e| err("xml", format!("the message to sign is not well-formed XML: {e}")))?;
     let doc = text.parse().map_err(|e| err("xml", format!("the message to sign is not well-formed XML: {e}")))?;
     let Some(target) = find_id(&doc, element_id) else {
         return Err(err("signature", format!("no element has ID {element_id}")));
     };
     let reference = canonicalize(target, Algorithm::Exclusive, &[], None);
-    let digest = b64_standard(&Sha256::digest(&reference));
-    let signature = signature_xml(element_id, &digest, cert_der);
+    let (digest_uri, hash) = crate::xmlsign::digest_for(method);
+    let digest = b64_standard(&hash.digest(&reference));
+    let signature = signature_xml(element_id, method, digest_uri, &digest, cert_der);
     let insert_at = issuer_end(text.as_str(), target);
     let mut with_sig = text.as_str().to_string();
     with_sig.insert_str(insert_at, &signature);
@@ -227,8 +225,7 @@ pub(crate) fn sign_enveloped(xml: &str, element_id: &str, key: &RsaPrivateKey, c
     let doc2 = text2.parse().map_err(|e| err("xml", format!("the message to sign is not well-formed XML: {e}")))?;
     let signed_info = find_signed_info(&doc2, element_id).ok_or_else(|| err("signature", "the message could not be signed"))?;
     let signed_bytes = canonicalize(signed_info, Algorithm::Exclusive, &[], None);
-    let hashed = sha256(&signed_bytes);
-    let sig = key.sign(Pkcs1v15Sign::new::<Sha256>(), &hashed).map_err(|e| err("signature", format!("the message could not be signed: {e}")))?;
+    let sig = crate::xmlsign::sign(key, method, &signed_bytes).map_err(|e| err("signature", format!("the message could not be signed: {e}")))?;
     let b64 = b64_standard(&sig);
     Ok(with_sig.replacen("@@SIG@@", &b64, 1))
 }
@@ -263,10 +260,10 @@ fn issuer_end(text: &str, target: Node<'_, '_>) -> usize {
     text[start..].find('>').map(|i| start + i + 1).unwrap_or(start)
 }
 
-fn signature_xml(element_id: &str, digest: &str, cert_der: &[u8]) -> String {
+fn signature_xml(element_id: &str, method: &str, digest_uri: &str, digest: &str, cert_der: &[u8]) -> String {
     let body = pem_body(&certificate_pem(cert_der));
     format!(
-        "<ds:Signature xmlns:ds=\"{NS_DSIG}\"><ds:SignedInfo xmlns:ds=\"{NS_DSIG}\"><ds:CanonicalizationMethod Algorithm=\"{EXC_C14N}\"/><ds:SignatureMethod Algorithm=\"{RSA_SHA256}\"/><ds:Reference URI=\"#{id}\"><ds:Transforms><ds:Transform Algorithm=\"{ENVELOPED}\"/><ds:Transform Algorithm=\"{EXC_C14N}\"/></ds:Transforms><ds:DigestMethod Algorithm=\"{DIGEST_256}\"/><ds:DigestValue>{digest}</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>@@SIG@@</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{body}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>",
+        "<ds:Signature xmlns:ds=\"{NS_DSIG}\"><ds:SignedInfo xmlns:ds=\"{NS_DSIG}\"><ds:CanonicalizationMethod Algorithm=\"{EXC_C14N}\"/><ds:SignatureMethod Algorithm=\"{method}\"/><ds:Reference URI=\"#{id}\"><ds:Transforms><ds:Transform Algorithm=\"{ENVELOPED}\"/><ds:Transform Algorithm=\"{EXC_C14N}\"/></ds:Transforms><ds:DigestMethod Algorithm=\"{digest_uri}\"/><ds:DigestValue>{digest}</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>@@SIG@@</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{body}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>",
         id = escape_xml(element_id),
     )
 }

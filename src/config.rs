@@ -3,11 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
-use rsa::RsaPrivateKey;
 use serde_json::{Map, Value};
 
 use crate::error::{err, SamlError};
-use crate::keys::{certificate_pem, load_certificate_der, load_private_key, private_pem, same_public};
+use crate::encryption::DecryptionKey;
+use crate::keys::{certificate_pem, load_certificate_der, load_signing_key, signing_key_matches_certificate};
+use crate::sigsign::SigningKey;
 
 /// Configuration with its files read and its defaults filled in.
 /// `signals` is present only when CAEP and RISC are off. `None` means on.
@@ -31,8 +32,20 @@ pub struct Config {
     /// feature), for `ServiceProvider` to build the embedded PEP from.
     #[cfg(feature = "pep")]
     pub(crate) pep: Option<Map<String, Value>>,
-    pub(crate) private_key: RsaPrivateKey,
+    /// The signing key (RSA, EC P-256/384/521, ML-DSA or SLH-DSA).
+    pub(crate) private_key: SigningKey,
     pub(crate) certificate_der: Vec<u8>,
+    /// The XML SignatureMethod URI every signed message uses
+    /// (`signatureAlgorithm`, else the key's own; `xmlsign`).
+    pub signature_method: &'static str,
+    /// The keys encrypted assertions are opened with: the encryption key
+    /// (`encryptionPrivateKey`), else the signing key when it is RSA or EC.
+    pub(crate) decryption_keys: Vec<DecryptionKey>,
+    /// The certificate published as `use="encryption"`, when the decryption
+    /// key is not the signing key.
+    pub(crate) encryption_certificate_der: Option<Vec<u8>>,
+    /// `allowCbcEncryption`: accept AES-CBC content (refused by default).
+    pub allow_cbc_encryption: bool,
     /// `ssf.clientCertificate` and `ssf.clientKey`: the Shared Signals
     /// receiver's own TLS client identity (PEM certificate, with its chain,
     /// and PEM private key), when the configuration gives one.
@@ -65,7 +78,9 @@ impl Config {
     pub fn ssf_tls(&self) -> crate::http::TlsOptions {
         let (cert, key) = match &self.ssf_client {
             Some((cert, key)) => (cert.clone(), key.clone()),
-            None => (self.certificate_pem.clone(), self.private_key_pem.clone()),
+            // native-tls (OpenSSL) presents an RSA or EC client key only.
+            None if matches!(self.private_key, SigningKey::Rsa(_) | SigningKey::Ec(_)) => (self.certificate_pem.clone(), self.private_key_pem.clone()),
+            None => (String::new(), String::new()),
         };
         crate::http::TlsOptions { cert, key, ca: self.idp_ca.clone() }
     }
@@ -189,19 +204,39 @@ pub fn resolve_config(config: &Map<String, Value>, base_dir: &str) -> Result<Con
     };
     let key_pem = material(key_text, &base, "privateKey")?;
     let cert_pem = material(cert_text, &base, "certificate")?;
-    let private_key = load_private_key(&key_pem).map_err(|e| {
-        if e.message.starts_with("the private key is ") {
-            e
-        } else if e.message.contains("cannot be read") {
-            e
-        } else {
-            err("config", format!("the private key or certificate cannot be read: {}", e.message))
-        }
-    })?;
+    let private_key = load_signing_key(&key_pem)?;
     let certificate_der = load_certificate_der(&cert_pem)?;
-    if !same_public(&private_key, &certificate_der) {
+    if !signing_key_matches_certificate(&private_key, &certificate_der) {
         return Err(err("config", "the certificate is not for the private key"));
     }
+    let signature_method = match config.get("signatureAlgorithm") {
+        None | Some(Value::Null) => crate::xmlsign::default_method(&private_key).map_err(|e| err("config", e))?,
+        Some(Value::String(name)) => {
+            let uri = crate::xmlsign::method_uri(name).ok_or_else(|| err("config", format!("signatureAlgorithm must be one of {}, not {name}", crate::xmlsign::names())))?;
+            crate::xmlsign::check_method(&private_key, uri).map_err(|e| err("config", format!("signatureAlgorithm: {e}")))?;
+            uri
+        }
+        Some(_) => return Err(err("config", "signatureAlgorithm must be a string")),
+    };
+    let enc_key_text = config.get("encryptionPrivateKey").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+    let enc_cert_text = config.get("encryptionCertificate").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+    let (decryption_keys, encryption_certificate_der) = match (enc_key_text, enc_cert_text) {
+        (Some(key_text), Some(cert_text)) => {
+            let key = DecryptionKey::from_pem(&material(key_text, &base, "encryptionPrivateKey")?).map_err(|e| err("config", format!("encryptionPrivateKey: {e}")))?;
+            let cert = load_certificate_der(&material(cert_text, &base, "encryptionCertificate")?)?;
+            if !key.matches_certificate(&cert) {
+                return Err(err("config", "encryptionCertificate is not for encryptionPrivateKey"));
+            }
+            (vec![key], Some(cert))
+        }
+        (None, None) => (DecryptionKey::from_signing_key(private_key.clone()).ok().into_iter().collect(), None),
+        _ => return Err(err("config", "encryptionPrivateKey and encryptionCertificate go together: give both or neither")),
+    };
+    let allow_cbc_encryption = match config.get("allowCbcEncryption") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(err("config", "allowCbcEncryption must be true or false")),
+    };
     let mut idp_meta = config.get("idpMetadata").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if idp_meta.is_empty() {
         return Err(err("config", "idpMetadata is required"));
@@ -249,7 +284,7 @@ pub fn resolve_config(config: &Map<String, Value>, base_dir: &str) -> Result<Con
     if config.get("pep").is_some_and(|v| !v.is_null()) {
         return Err(err("config", "pep is configured, and this build has no embedded PEP (the saml2-sp `pep` feature)"));
     }
-    let private_key_pem = private_pem(&private_key);
+    let private_key_pem = private_key.to_pkcs8_pem();
     Ok(Config {
         entity_id,
         acs_url,
@@ -270,6 +305,10 @@ pub fn resolve_config(config: &Map<String, Value>, base_dir: &str) -> Result<Con
         pep,
         private_key,
         certificate_der,
+        signature_method,
+        decryption_keys,
+        encryption_certificate_der,
+        allow_cbc_encryption,
         ssf_client,
     })
 }
