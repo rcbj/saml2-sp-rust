@@ -11,7 +11,6 @@
 use crate::canon::verify_signed_id;
 use crate::keys::load_certificate_der;
 use crate::response::{validate_response, Received, ValidationContext};
-use crate::support::sp_key;
 use crate::xmlsigalg::XML_METHOD_NAMES;
 use crate::{verify_compact_jws, MemoryReplayCache, SamlError, JWS_ALGORITHMS, XML_METHODS};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -92,7 +91,8 @@ fn consume_with(vector: &Value, response: &str) -> SamlError {
         acs_url: ACS,
         idp_entity_id: "https://sts.example.test/realms/interop",
         idp_certificates: &certs,
-        decryption_key: &sp_key().private_key,
+        decryption_keys: &[],
+        allow_cbc: false,
         clock_skew_ms: 0,
         want_assertions_signed: true,
         want_assertions_encrypted: false,

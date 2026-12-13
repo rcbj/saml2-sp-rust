@@ -6,13 +6,11 @@ use std::io::{Read, Write};
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
-use rsa::pkcs1v15::Pkcs1v15Sign;
-use rsa::RsaPrivateKey;
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use sha2::{Digest, Sha256};
 
 use crate::error::{err, SamlError};
 use crate::keys::{b64_decode, b64_standard};
-use crate::xml::{escape_xml, RSA_SHA256, RSA_SHA384, RSA_SHA512};
+use crate::xml::escape_xml;
 use crate::xmlsigalg::{self, XmlKey};
 
 const MAX_INFLATED: usize = 1024 * 1024;
@@ -91,27 +89,16 @@ pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {
     Sha256::digest(data).to_vec()
 }
 
-fn sign_pkcs1(key: &RsaPrivateKey, alg: &str, digest: &[u8]) -> Result<Vec<u8>, SamlError> {
-    let signed = match alg {
-        RSA_SHA256 => key.sign(Pkcs1v15Sign::new::<Sha256>(), digest),
-        RSA_SHA384 => key.sign(Pkcs1v15Sign::new::<Sha384>(), digest),
-        RSA_SHA512 => key.sign(Pkcs1v15Sign::new::<Sha512>(), digest),
-        _ => return Err(err("signature", format!("the query is signed with {alg}, which is refused"))),
-    };
-    signed.map_err(|e| err("signature", format!("the query string could not be signed: {e}")))
-}
-
-pub(crate) fn redirect_query(param: &str, xml: &str, relay_state: Option<&str>, key: &RsaPrivateKey) -> Result<String, SamlError> {
+pub(crate) fn redirect_query(param: &str, xml: &str, relay_state: Option<&str>, key: &crate::sigsign::SigningKey, method: &str) -> Result<String, SamlError> {
     let deflated = deflate_raw(xml.as_bytes())?;
     let encoded = b64_standard(&deflated);
     let mut parts = vec![format!("{param}={}", uri_escape(&encoded))];
     if let Some(relay) = relay_state {
         parts.push(format!("RelayState={}", uri_escape(relay)));
     }
-    parts.push(format!("SigAlg={}", uri_escape(RSA_SHA256)));
+    parts.push(format!("SigAlg={}", uri_escape(method)));
     let signed = parts.join("&");
-    let digest = sha256(signed.as_bytes());
-    let sig = sign_pkcs1(key, RSA_SHA256, &digest)?;
+    let sig = crate::xmlsign::sign(key, method, signed.as_bytes()).map_err(|e| err("signature", format!("the query string could not be signed: {e}")))?;
     Ok(format!("{signed}&Signature={}", uri_escape(&b64_standard(&sig))))
 }
 

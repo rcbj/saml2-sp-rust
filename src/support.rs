@@ -130,7 +130,8 @@ pub fn assertion_xml(o: &AssertionOpt) -> (String, String) {
 pub fn sign_xml(xml: &str, id: &str, key: Option<&RsaPrivateKey>, cert: Option<&[u8]>) -> String {
     let key = key.unwrap_or(&idp_key().private_key);
     let cert = cert.unwrap_or(&idp_key().certificate_der);
-    sign_enveloped(xml, id, key, cert).unwrap_or_else(|e| panic!("{e} :: {}", &xml[..xml.len().min(180)]))
+    let key = crate::sigsign::SigningKey::Rsa(Box::new(key.clone()));
+    sign_enveloped(xml, id, &key, crate::xmlsign::RSA_SHA256, cert).unwrap_or_else(|e| panic!("{e} :: {}", &xml[..xml.len().min(180)]))
 }
 
 pub fn signed_assertion(o: &AssertionOpt) -> (String, String) {
