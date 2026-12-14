@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 use rand::Rng;
-use rsa::RsaPrivateKey;
 use sha1::{Digest, Sha1};
 
 use crate::canon::{parse_tree, sign_enveloped, verify_signed_id};
@@ -46,7 +45,8 @@ pub(crate) struct ArtifactInput<'a> {
     pub services: &'a std::collections::HashMap<i32, String>,
     pub first_ars: &'a str,
     pub idp_certificates: &'a [Vec<u8>],
-    pub key: &'a RsaPrivateKey,
+    pub key: &'a crate::sigsign::SigningKey,
+    pub signature_method: &'a str,
     pub certificate_der: &'a [u8],
     pub tls: Option<&'a TlsOptions>,
 }
@@ -72,7 +72,7 @@ pub(crate) fn resolve_artifact(data: ArtifactInput<'_>) -> Result<(String, Strin
         escape_xml(data.entity_id),
         escape_xml(data.artifact)
     );
-    let signed = sign_enveloped(&unsigned, &element_id, data.key, data.certificate_der)?;
+    let signed = sign_enveloped(&unsigned, &element_id, data.key, data.signature_method, data.certificate_der)?;
     let envelope = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><soap:Envelope xmlns:soap=\"{NS_SOAP}\"><soap:Body>{signed}</soap:Body></soap:Envelope>");
     let answer = send(
         &location,

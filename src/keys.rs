@@ -3,8 +3,7 @@
 
 use base64::Engine as _;
 use rcgen::{CertificateParams, DnType, IsCa, KeyPair as RcKeyPair, KeyUsagePurpose, ExtendedKeyUsagePurpose};
-use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use rsa::pkcs8::EncodePrivateKey;
 use rsa::traits::PublicKeyParts;
 use rsa::RsaPrivateKey;
 use sha2::{Digest, Sha256};
@@ -100,24 +99,25 @@ pub fn create_self_signed_key_pair_for(subject: &CertificateSubject, days: i64, 
     Ok(KeyMaterial { private_key_pem, certificate_pem, private_key, certificate_der: der })
 }
 
-pub(crate) fn load_private_key(pem_text: &str) -> Result<RsaPrivateKey, SamlError> {
-    if let Ok(key) = RsaPrivateKey::from_pkcs8_pem(pem_text) {
-        return Ok(key);
+/// The service provider's signing key from PEM: RSA (2048 bits or more), EC
+/// P-256/P-384/P-521, ML-DSA (RFC 9881 seed) or SLH-DSA (RFC 9909), as PKCS #8,
+/// SEC 1 or PKCS #1. Other keys are refused: no XML signature method takes them.
+pub(crate) fn load_signing_key(pem_text: &str) -> Result<crate::sigsign::SigningKey, SamlError> {
+    if pem_text.contains("OPENSSH") {
+        return Err(err("config", "the private key is openssh; give a PEM PKCS #8 key"));
     }
-    if let Ok(key) = RsaPrivateKey::from_pkcs1_pem(pem_text) {
-        return Ok(key);
+    let key = crate::sigsign::SigningKey::from_pem(pem_text).map_err(|e| err("config", format!("the private key or certificate cannot be read: {e}")))?;
+    crate::xmlsign::default_method(&key).map_err(|e| err("config", format!("the private key cannot sign: {e}")))?;
+    Ok(key)
+}
+
+/// Whether the certificate's public key is the signing key's.
+pub(crate) fn signing_key_matches_certificate(key: &crate::sigsign::SigningKey, der: &[u8]) -> bool {
+    if let crate::sigsign::SigningKey::Rsa(rsa) = key {
+        return public_from_cert(der).map(|public| rsa.n() == public.n() && rsa.e() == public.e()).unwrap_or(false);
     }
-    let kind = if pem_text.contains("EC PRIVATE KEY") {
-        "ec"
-    } else if pem_text.contains("OPENSSH") {
-        "openssh"
-    } else {
-        "unrecognized"
-    };
-    if pem_text.contains("BEGIN") && kind != "unrecognized" {
-        return Err(err("config", format!("the private key is {kind}; an RSA key is required")));
-    }
-    Err(err("config", format!("the private key or certificate cannot be read: unrecognized private key")))
+    let Ok((_, cert)) = X509Certificate::from_der(der) else { return false };
+    cert.public_key().subject_public_key.data.as_ref() == key.public_bytes().as_slice()
 }
 
 pub(crate) fn load_certificate_der(pem_text: &str) -> Result<Vec<u8>, SamlError> {
@@ -137,10 +137,6 @@ pub(crate) fn pem_der(pem_text: &str) -> Result<Vec<u8>, String> {
         return Err("no PEM block".to_string());
     }
     base64::engine::general_purpose::STANDARD.decode(body).map_err(|e| e.to_string())
-}
-
-pub(crate) fn private_pem(key: &RsaPrivateKey) -> String {
-    key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).map(|pem| pem.to_string()).unwrap_or_default()
 }
 
 pub(crate) fn certificate_pem(der: &[u8]) -> String {
@@ -179,11 +175,6 @@ pub(crate) fn public_from_cert(der: &[u8]) -> Result<rsa::RsaPublicKey, SamlErro
     }
 }
 
-pub(crate) fn same_public(key: &RsaPrivateKey, der: &[u8]) -> bool {
-    let Ok(public) = public_from_cert(der) else { return false };
-    key.n() == public.n() && key.e() == public.e()
-}
-
 pub(crate) fn b64_standard(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -191,4 +182,80 @@ pub(crate) fn b64_standard(bytes: &[u8]) -> String {
 pub(crate) fn b64_decode(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
     let compact: String = value.split_whitespace().collect();
     base64::engine::general_purpose::STANDARD.decode(compact)
+}
+
+/// A generated key and its certificate, as PEM (and the certificate's DER).
+pub struct GeneratedKeyPair {
+    pub private_key_pem: String,
+    pub certificate_pem: String,
+    pub certificate_der: Vec<u8>,
+}
+
+impl GeneratedKeyPair {
+    pub fn fingerprint256(&self) -> String {
+        let sum = Sha256::digest(&self.certificate_der);
+        sum.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+    }
+
+    pub fn valid_to(&self) -> String {
+        let Ok((_, cert)) = X509Certificate::from_der(&self.certificate_der) else {
+            return String::new();
+        };
+        format_valid_to(cert.validity().not_after.to_datetime())
+    }
+}
+
+/// The signing key types `generate-keys --key-type` makes.
+pub const SIGNING_KEY_TYPES: &[&str] = &[
+    "rsa-2048", "rsa-3072", "rsa-4096", "ec-p256", "ec-p384", "ec-p521", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "slh-dsa-sha2-128s", "slh-dsa-shake-128s",
+];
+
+/// A new signing key of `key_type` (one of [`SIGNING_KEY_TYPES`]) and a
+/// self-signed certificate for it (keyUsage digitalSignature).
+pub fn create_signing_key_pair(subject: &CertificateSubject, days: i64, key_type: &str) -> Result<GeneratedKeyPair, SamlError> {
+    if let Some(bits) = key_type.strip_prefix("rsa-") {
+        let bits: usize = bits.parse().map_err(|_| err("config", format!("{key_type} is not a key type ({})", SIGNING_KEY_TYPES.join(", "))))?;
+        if ![2048, 3072, 4096].contains(&bits) {
+            return Err(err("config", "an RSA key is 2048, 3072 or 4096 bits"));
+        }
+        let pair = create_self_signed_key_pair_for(subject, days, bits)?;
+        return Ok(GeneratedKeyPair { private_key_pem: pair.private_key_pem, certificate_pem: pair.certificate_pem, certificate_der: pair.certificate_der });
+    }
+    let alg = match key_type {
+        "ec-p256" => "ES256",
+        "ec-p384" => "ES384",
+        "ec-p521" => "ES512",
+        "ml-dsa-44" => "ML-DSA-44",
+        "ml-dsa-65" => "ML-DSA-65",
+        "ml-dsa-87" => "ML-DSA-87",
+        "slh-dsa-sha2-128s" => "SLH-DSA-SHA2-128s",
+        "slh-dsa-shake-128s" => "SLH-DSA-SHAKE-128s",
+        _ => return Err(err("config", format!("{key_type} is not a key type ({})", SIGNING_KEY_TYPES.join(", ")))),
+    };
+    let key = crate::sigsign::SigningKey::generate(alg).map_err(|e| err("config", format!("the key could not be generated: {e}")))?;
+    let spki = crate::certgen::signing_spki(&key).map_err(|e| err("config", e))?;
+    let spec = crate::certgen::CertSpec { common_name: &subject.common_name, organization: &subject.organization, uris: &subject.uris, days, signing: true };
+    let der = crate::certgen::certificate(&spki, &spec, &key, None).map_err(|e| err("config", format!("the certificate could not be signed: {e}")))?;
+    Ok(GeneratedKeyPair { private_key_pem: key.to_pkcs8_pem(), certificate_pem: certificate_pem(&der), certificate_der: der })
+}
+
+/// A new ML-KEM decryption key (512, 768 or 1024) and its certificate
+/// (keyUsage keyEncipherment, RFC 9935), issued by the service provider's
+/// signing key and certificate: an ML-KEM key cannot sign its own.
+pub fn create_encryption_key_pair(subject: &CertificateSubject, days: i64, level: u16, issuer_key_pem: &str, issuer_cert_pem: &str) -> Result<GeneratedKeyPair, SamlError> {
+    let issuer = load_signing_key(issuer_key_pem)?;
+    let issuer_der = load_certificate_der(issuer_cert_pem)?;
+    if !signing_key_matches_certificate(&issuer, &issuer_der) {
+        return Err(err("config", "the issuing certificate is not for the issuing key"));
+    }
+    let (issuer_cn, issuer_o) = {
+        let (_, cert) = X509Certificate::from_der(&issuer_der).map_err(|e| err("config", format!("the issuing certificate cannot be read: {e}")))?;
+        let cn = cert.subject().iter_common_name().next().and_then(|a| a.as_str().ok()).unwrap_or("").to_string();
+        let o = cert.subject().iter_organization().next().and_then(|a| a.as_str().ok()).unwrap_or("").to_string();
+        (cn, o)
+    };
+    let key = crate::encryption::DecryptionKey::generate_mlkem(level).map_err(|e| err("config", e))?;
+    let spec = crate::certgen::CertSpec { common_name: &subject.common_name, organization: &subject.organization, uris: &subject.uris, days, signing: false };
+    let der = crate::certgen::certificate(&key.spki(), &spec, &issuer, Some((&issuer_cn, &issuer_o))).map_err(|e| err("config", format!("the certificate could not be signed: {e}")))?;
+    Ok(GeneratedKeyPair { private_key_pem: key.to_pkcs8_pem(), certificate_pem: certificate_pem(&der), certificate_der: der })
 }

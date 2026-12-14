@@ -12,9 +12,9 @@ let request = sp.login(&saml2_sp::LoginOptions { relay_state: Some("/home".into(
 let who = sp.acs(method, raw_url, &saml2_sp::AcsBody::Text(body), &[request.id])?;
 ```
 
-The crate is `saml2-sp`. `saml.json` uses the same keys as the Python service provider: `entityId`, `acsUrl`, `privateKey`, `certificate`, `idpMetadata`, and the optional `requestBinding`, `responseBinding`, `idpCa`, `idpEntityId`, `nameIdFormat`, `clockSkewSeconds`, `wantAssertionsSigned`, `wantAssertionsEncrypted`, `allowUnsolicited`, `signals`, and (with the `pep` feature) `pep`. A value may be PEM text, a file path, or an `env:` / `file:` placeholder. `signals` omitted or `true` leaves the Shared Signals receiver available and is omitted from the resolved configuration. `false` turns it off, does not require transmitter metadata, and is stored as `signals: false`. Any other value is a configuration error: `signals must be true or false`. SAML does not send OAuth scopes, so the flag does not change the `AuthnRequest`.
+The crate is `saml2-sp`. `saml.json` uses the same keys as the Python service provider: `entityId`, `acsUrl`, `privateKey`, `certificate`, `idpMetadata`, and the optional `requestBinding`, `responseBinding`, `idpCa`, `idpEntityId`, `nameIdFormat`, `clockSkewSeconds`, `wantAssertionsSigned`, `wantAssertionsEncrypted`, `allowUnsolicited`, `signatureAlgorithm`, `encryptionPrivateKey` and `encryptionCertificate` (both or neither), `allowCbcEncryption`, `signals`, and (with the `pep` feature) `pep`. A value may be PEM text, a file path, or an `env:` / `file:` placeholder. `signals` omitted or `true` leaves the Shared Signals receiver available and is omitted from the resolved configuration. `false` turns it off, does not require transmitter metadata, and is stored as `signals: false`. Any other value is a configuration error: `signals must be true or false`. SAML does not send OAuth scopes, so the flag does not change the `AuthnRequest`.
 
-`login` returns a redirect URL or `post_form_html` fields. `acs` accepts a POST body as text or a list of fields. Artifact resolution is a signed SOAP `ArtifactResolve`. HTTP-Redirect query signatures use RSA-SHA256 (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`). Success is `urn:oasis:names:tc:SAML:2.0:status:Success`.
+`login` returns a redirect URL or `post_form_html` fields. `acs` accepts a POST body as text or a list of fields. Artifact resolution is a signed SOAP `ArtifactResolve`. What it signs, verifies and decrypts, and with which algorithms, is under [Signature algorithms](docs/algorithms.md#signature-algorithms) and [Encryption algorithms](docs/algorithms.md#encryption-algorithms). Success is `urn:oasis:names:tc:SAML:2.0:status:Success`.
 
 ```sh
 docker compose build
@@ -27,6 +27,10 @@ docker run --rm --user "$(id -u):$(id -g)" \
   saml2-sp-rust-demo \
   saml2-sp metadata --config demo/saml.json
 ```
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
 
 ## Thread safety
 

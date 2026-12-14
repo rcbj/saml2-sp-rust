@@ -5,14 +5,22 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use saml2_sp::{create_self_signed_key_pair_for, metadata_document, read_idp_metadata, resolve_config, service_provider_subject};
+use saml2_sp::{create_encryption_key_pair, create_signing_key_pair, metadata_document, read_idp_metadata, resolve_config, service_provider_subject, SIGNING_KEY_TYPES};
 use serde_json::{Map, Value};
 
 const USAGE: &str = "Usage:
-  saml2-sp generate-keys --config <saml.json> [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
-  saml2-sp generate-keys --key <file> --cert <file> [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
-      A new RSA key and a self-signed certificate, written where the configuration's privateKey and
+  saml2-sp generate-keys --config <saml.json> [--key-type <type>] [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
+  saml2-sp generate-keys --key <file> --cert <file> [--key-type <type>] [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
+      A new signing key and a self-signed certificate, written where the configuration's privateKey and
       certificate point (or to --key and --cert). Refuses to replace existing files without --force.
+      --key-type is rsa-2048, rsa-3072 (the default, or rsa-<--bits>), rsa-4096, ec-p256, ec-p384, ec-p521,
+      ml-dsa-44, ml-dsa-65, ml-dsa-87, slh-dsa-sha2-128s or slh-dsa-shake-128s.
+
+  saml2-sp generate-keys --encryption ml-kem-768 [--config <saml.json> | --key <file> --cert <file> --enc-key <file> --enc-cert <file>] [--force]
+      An ML-KEM-512/768/1024 decryption key and its certificate (keyUsage keyEncipherment), issued by the
+      existing signing key and certificate (an ML-KEM key cannot sign), written where the configuration's
+      encryptionPrivateKey and encryptionCertificate point (or to --enc-key and --enc-cert). The signing
+      pair is left as it is.
       The subject is CN=<--cn, default 'saml2-sp service provider'>, O=saml2-sp, and the entityID
       (--entity-id, else the configuration's entityId) as a subjectAltName URI: never a bare host.
 
@@ -69,10 +77,13 @@ fn parse_args(argv: &[String]) -> Result<(String, BTreeMap<String, String>), Str
     Ok((command, args))
 }
 
-struct Locations { key: String, cert: String, cn: String, entity_id: String }
+struct Locations { key: String, cert: String, cn: String, entity_id: String, enc_key: String, enc_cert: String }
 
 fn generate_keys(args: &BTreeMap<String, String>) -> Result<(), String> {
     let paths = key_paths(args)?;
+    if let Some(level) = args.get("encryption") {
+        return generate_encryption_key(args, &paths, level);
+    }
     if args.get("force").map(String::as_str) != Some("true") && (exists(&paths.key) || exists(&paths.cert)) {
         let which = if exists(&paths.key) { &paths.key } else { &paths.cert };
         return Err(format!("{which} already exists; pass --force to replace the key pair.\nReplacing it means giving the identity provider the new metadata before the next sign-in."));
@@ -90,7 +101,11 @@ fn generate_keys(args: &BTreeMap<String, String>) -> Result<(), String> {
         _ => 3072,
     };
     let subject = service_provider_subject(&paths.cn, &paths.entity_id);
-    let pair = create_self_signed_key_pair_for(&subject, days, bits).map_err(|e| e.to_string())?;
+    let key_type = args.get("key-type").cloned().unwrap_or_else(|| format!("rsa-{bits}"));
+    if !SIGNING_KEY_TYPES.contains(&key_type.as_str()) {
+        return Err(format!("--key-type must be one of {}", SIGNING_KEY_TYPES.join(", ")));
+    }
+    let pair = create_signing_key_pair(&subject, days, &key_type).map_err(|e| e.to_string())?;
     write_mode(&paths.key, &pair.private_key_pem, 0o600)?;
     write_mode(&paths.cert, &pair.certificate_pem, 0o644)?;
     println!("Wrote the private key  {} (mode 600)", paths.key);
@@ -102,8 +117,38 @@ fn generate_keys(args: &BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
+fn generate_encryption_key(args: &BTreeMap<String, String>, paths: &Locations, level: &str) -> Result<(), String> {
+    let level: u16 = match level {
+        "ml-kem-512" => 512,
+        "ml-kem-768" => 768,
+        "ml-kem-1024" => 1024,
+        _ => return Err("--encryption must be ml-kem-512, ml-kem-768 or ml-kem-1024".to_string()),
+    };
+    let (enc_key, enc_cert) = (paths.enc_key.clone(), paths.enc_cert.clone());
+    if enc_key.is_empty() || enc_cert.is_empty() {
+        return Err(format!("--encryption needs the configuration's encryptionPrivateKey and encryptionCertificate, or --enc-key and --enc-cert\n\n{USAGE}"));
+    }
+    if args.get("force").map(String::as_str) != Some("true") && (exists(&enc_key) || exists(&enc_cert)) {
+        return Err(format!("{enc_key} or {enc_cert} already exists; pass --force to replace the encryption key."));
+    }
+    let issuer_key = std::fs::read_to_string(&paths.key).map_err(|e| format!("the signing key {} cannot be read: {e}", paths.key))?;
+    let issuer_cert = std::fs::read_to_string(&paths.cert).map_err(|e| format!("the signing certificate {} cannot be read: {e}", paths.cert))?;
+    let days = args.get("days").and_then(|d| d.parse::<i64>().ok()).filter(|d| *d > 0).unwrap_or(1095);
+    let subject = service_provider_subject(&paths.cn, &paths.entity_id);
+    let pair = create_encryption_key_pair(&subject, days, level, &issuer_key, &issuer_cert).map_err(|e| e.to_string())?;
+    write_mode(&enc_key, &pair.private_key_pem, 0o600)?;
+    write_mode(&enc_cert, &pair.certificate_pem, 0o644)?;
+    println!("Wrote the ML-KEM-{level} decryption key  {enc_key} (mode 600)");
+    println!("Wrote its certificate              {enc_cert}");
+    println!("  valid to  {}", pair.valid_to());
+    println!("  sha256    {}", pair.fingerprint256());
+    Ok(())
+}
+
 fn key_paths(args: &BTreeMap<String, String>) -> Result<Locations, String> {
     let mut key = args.get("key").cloned().unwrap_or_default();
+    let mut enc_key = args.get("enc-key").cloned().unwrap_or_default();
+    let mut enc_cert = args.get("enc-cert").cloned().unwrap_or_default();
     let mut cert = args.get("cert").cloned().unwrap_or_default();
     let cn = args.get("cn").cloned().unwrap_or_default();
     let mut entity_id = args.get("entity-id").cloned().unwrap_or_default();
@@ -121,11 +166,15 @@ fn key_paths(args: &BTreeMap<String, String>) -> Result<Locations, String> {
         if key.is_empty() { key = at(&raw_string(&raw, "privateKey"), "privateKey")?; }
         if cert.is_empty() { cert = at(&raw_string(&raw, "certificate"), "certificate")?; }
         if entity_id.is_empty() { entity_id = raw_string(&raw, "entityId"); }
+        if enc_key.is_empty() && !raw_string(&raw, "encryptionPrivateKey").is_empty() { enc_key = at(&raw_string(&raw, "encryptionPrivateKey"), "encryptionPrivateKey")?; }
+        if enc_cert.is_empty() && !raw_string(&raw, "encryptionCertificate").is_empty() { enc_cert = at(&raw_string(&raw, "encryptionCertificate"), "encryptionCertificate")?; }
     }
     if key.is_empty() || cert.is_empty() {
         return Err(format!("generate-keys needs --config, or --key and --cert\n\n{USAGE}"));
     }
-    Ok(Locations { key: abs_string(&key), cert: abs_string(&cert), cn, entity_id })
+    let enc_key = if enc_key.is_empty() { enc_key } else { abs_string(&enc_key) };
+    let enc_cert = if enc_cert.is_empty() { enc_cert } else { abs_string(&enc_cert) };
+    Ok(Locations { key: abs_string(&key), cert: abs_string(&cert), cn, entity_id, enc_key, enc_cert })
 }
 
 fn write_metadata(args: &BTreeMap<String, String>) -> Result<(), String> {
