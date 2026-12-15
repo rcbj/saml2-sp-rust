@@ -265,3 +265,12 @@ assert mod.parse_args(["--new-sp-keys"], {}).new_sp_keys is True and mod.parse_a
     let _ = std::fs::remove_dir_all(&dir);
     assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
+
+// The install script's Iya-Transaction-ID handling (scripts/admin_transactions.py), through its
+// unit tests against a stubbed HTTP layer (scripts/test_admin_transactions.py).
+#[test]
+fn configure_script_transaction_identifiers() {
+    let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+    let out = Command::new("python3").args(["-m", "unittest", "-v", "test_admin_transactions"]).current_dir(&scripts).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}

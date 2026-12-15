@@ -37,6 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from trust_chain import save_trust_chain  # noqa: E402
+from admin_transactions import AdminTransactions  # noqa: E402
 
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
@@ -788,10 +789,25 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("neither ADMIN_API_CLIENT_SECRET nor STS_ADMIN_API_CLIENT_SECRET is set, so no /admin-api token can be minted.")
     token = mint_admin_token(origin, base, ca, secret)
 
+    # An operation the management API marks (roles/add-member, users/set-password) needs a fresh
+    # Iya-Transaction-ID where the realm's transactions.enforce is on, as it is in product mode:
+    # scripts/admin_transactions.py creates one per call with the token that makes the call, and
+    # falls back to a bare call when the iya-sts cannot. The identifier is never printed.
+    transactions = AdminTransactions(
+        base, lambda url, method, headers, body: _json(url, ca, method, headers, body, refuse_denied=False))
+
+    def admin_post(path: str, body, bearer: str, refuse_denied: bool = True) -> dict:
+        url = f"{base}/admin-api{path}"
+        headers = {"accept": "application/json", "content-type": "application/json", "authorization": f"Bearer {bearer}"}
+        headers.update(transactions.headers("POST", url, bearer))
+        reply = _json(url, ca, "POST", headers, json.dumps(body), refuse_denied=refuse_denied)
+        refused = transactions.refusal("POST", url, reply)
+        if refused:
+            raise SystemExit(refused)
+        return reply
+
     def api(path: str, body) -> dict:
-        return _json(f"{base}/admin-api{path}", ca, "POST", {
-            "accept": "application/json", "content-type": "application/json", "authorization": f"Bearer {token}",
-        }, json.dumps(body))
+        return admin_post(path, body, token)
 
     security_token: list[str] = []
 
@@ -806,9 +822,7 @@ def main(argv: list[str] | None = None) -> None:
             if not security_token:
                 security_token.append(mint_admin_token(origin, base, ca, secret, "admin:read admin:security"))
             bearer = security_token[0]
-        return _json(f"{base}/admin-api{path}", ca, "POST", {
-            "accept": "application/json", "content-type": "application/json", "authorization": f"Bearer {bearer}",
-        }, json.dumps(body), refuse_denied=False)
+        return admin_post(path, body, bearer, refuse_denied=False)
 
     create, upload = plan_for(files, base, args.test_user, sp_metadata_xml)[:2]
     created = api("/applications/create", create["body"])
