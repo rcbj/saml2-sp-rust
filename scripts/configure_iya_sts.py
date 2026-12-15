@@ -882,9 +882,15 @@ def main(argv: list[str] | None = None) -> None:
         password = os.environ.get("SAML_DEMO_USER_PASSWORD") or ""
         if found["body"].get("known") is True and password:
             written = api("/users/set-password", {"user": args.test_user, "password": password, "passwordConfirm": password})
-            if not written["body"].get("ok"):
+            if not written["body"].get("ok") and written["body"].get("reason") == "password-history":
+                # A re-run with the same SAML_DEMO_USER_PASSWORD: the realm's password policy refuses
+                # the account's current password and its recent ones, so the password stays as it is.
+                print(f"User {args.test_user} already exists; its password is unchanged: iya-sts refuses "
+                      "SAML_DEMO_USER_PASSWORD as its current or a recent password (password-history).")
+            elif not written["body"].get("ok"):
                 raise SystemExit(f"setting {args.test_user}'s password was refused: {json.dumps(written['body'])[:300]}")
-            print(f"User {args.test_user} already exists; its password is now SAML_DEMO_USER_PASSWORD.")
+            else:
+                print(f"User {args.test_user} already exists; its password is now SAML_DEMO_USER_PASSWORD.")
         elif found["body"].get("known") is True:
             print(f"User {args.test_user} already exists; its password is unchanged (set SAML_DEMO_USER_PASSWORD to replace it).")
         else:
