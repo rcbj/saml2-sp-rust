@@ -16,6 +16,10 @@ use sha2::Sha256;
 
 /// The pages' Content-Security-Policy: their own styles and scripts only.
 const PAGE_CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+// Browsers do not separate cookies by port, so two demos on one host must not share a cookie
+// name: each of this demo's is named after the repository.
+const SESSION_COOKIE: &str = "saml2_sp_rust_sid";
+const PENDING_COOKIE: &str = "saml2_sp_rust_pending";
 const SESSION_MS: i64 = 8 * 60 * 60 * 1000;
 
 struct Held { login: SamlLogin, expires_ms: i64 }
@@ -682,7 +686,7 @@ fn page(app: &App, req: &Request) -> Response {
     }
     let state = app.receiver_state.lock().expect("state").clone();
     if let Some(current) = current_session(app, req) {
-        let sid = cookie_value(req, "sid");
+        let sid = cookie_value(req, SESSION_COOKIE);
         // Three tabs: Identity, CAEP & RISC events, and Policy enforcement.
         let tab = match query_value(&req.query, "tab").as_str() {
             "pep" => "pep",
@@ -869,12 +873,12 @@ fn session_panes(sp: &ServiceProvider, login: &SamlLogin, facts: &SessionFacts, 
         ("AuthnRequest", format!("signed with privateKey (RSA-SHA256), sent by HTTP-{}", if c.request_binding == "post" { "POST" } else { "Redirect" })),
         ("Signature", format!("{signature}, checked against the identity provider's {} signing certificate(s) ({})", certs.len(), certs.join(", "))),
         ("Encryption", encryption.to_string()),
-        ("InResponseTo", if c.allow_unsolicited { "unsolicited responses are allowed".to_string() } else { "must name an AuthnRequest this browser sent (the saml_pending cookie)".to_string() }),
+        ("InResponseTo", if c.allow_unsolicited { "unsolicited responses are allowed".to_string() } else { "must name an AuthnRequest this browser sent (the saml2_sp_rust_pending cookie)".to_string() }),
         ("Audience and recipient", format!("AudienceRestriction must name {}, SubjectConfirmationData's Recipient {}", c.entity_id, c.acs_url)),
         ("Validity", format!("Conditions NotBefore / NotOnOrAfter and the bearer confirmation's NotOnOrAfter are checked with {} ms of clock skew", c.clock_skew_ms)),
         ("Replay", "each assertion ID is accepted once (the replay cache)".to_string()),
         ("TLS", if c.idp_ca.is_empty() { "the identity provider is verified against the system's roots".to_string() } else { "the identity provider is verified against idpCa's trust chain".to_string() }),
-        ("Session", format!("server-side, in this process; the browser holds only the sid cookie (HttpOnly, SameSite=Lax{})", if facts.secure_cookies { ", Secure" } else { "" })),
+        ("Session", format!("server-side, in this process; the browser holds only the {SESSION_COOKIE} cookie (HttpOnly, SameSite=Lax{})", if facts.secure_cookies { ", Secure" } else { "" })),
         ("Shared Signals", if stream.is_empty() { "not running".to_string() } else {
             format!("{stream}; authenticated to the transmitter by mutual TLS with {}", if c.ssf_client_is_separate() { "its own client certificate (ssf.clientCertificate)" } else { "the SP key pair" })
         }),
@@ -933,7 +937,7 @@ fn session_panes(sp: &ServiceProvider, login: &SamlLogin, facts: &SessionFacts, 
         ("InResponseTo".into(), login.in_response_to.clone().unwrap_or_else(|| "— (unsolicited)".into())),
     ];
     let secrets = vec![
-        ("Session cookie (sid)".to_string(), fingerprint(facts.sid.as_bytes())),
+        (format!("Session cookie ({SESSION_COOKIE})"), fingerprint(facts.sid.as_bytes())),
         ("SessionIndex".into(), if login.session_index.is_empty() { "none was sent".into() } else { fingerprint(login.session_index.as_bytes()) }),
     ];
     out.push_str(&pane("credentials-card", "Credentials", "", &format!(
@@ -1102,7 +1106,7 @@ fn login(app: &App, req: &Request) -> Response {
         Err(error) => return page_html("Sign-in", &format!("<h1>Sign-in failed</h1><p class=\"problem\">{}</p>", escape(&error.to_string())), 400),
     };
     let pending = seal(app, &json!({"ids": [made.id]}));
-    let cookie = cookie("saml_pending", &pending, &acs_path(sp), 600, "None", app.secure_cookies);
+    let cookie = cookie(PENDING_COOKIE, &pending, &acs_path(sp), 600, "None", app.secure_cookies);
     if made.binding == "redirect" {
         return Response { status: 302, headers: vec![("location".into(), made.url), ("referrer-policy".into(), "no-referrer".into()), ("set-cookie".into(), cookie)], body: Vec::new() };
     }
@@ -1117,13 +1121,13 @@ fn acs(app: &App, req: &Request) -> Response {
         Err(error) => return page_html("Sign-in failed", &format!("<h1>Sign-in failed</h1><p class=\"problem\">{}</p>", escape(&error)), 400),
     };
     let body = if req.method == "POST" { AcsBody::Text(req.body.clone()) } else { AcsBody::None };
-    let pending = unseal(app, &cookie_value(req, "saml_pending"));
+    let pending = unseal(app, &cookie_value(req, PENDING_COOKIE));
     let mut ids = Vec::new();
     if let Some(list) = pending.get("ids").and_then(|v| v.as_array()) {
         for item in list { if let Some(text) = item.as_str() { ids.push(text.to_string()); } }
     }
     let target = if req.query.is_empty() { req.path.clone() } else { format!("{}?{}", req.path, req.query) };
-    let clear = cookie("saml_pending", "", &acs_path(sp), 0, "None", app.secure_cookies);
+    let clear = cookie(PENDING_COOKIE, "", &acs_path(sp), 0, "None", app.secure_cookies);
     match sp.acs(&req.method, &target, &body, &ids) {
         Err(error) => {
             let mut response = page_html("Sign-in failed", &format!("<h1>Sign-in failed</h1><p class=\"problem\">{}</p><p><a href=\"/\">Start again</a></p>", escape(&error.to_string())), 400);
@@ -1134,7 +1138,7 @@ fn acs(app: &App, req: &Request) -> Response {
             let (sid, until) = remember_sign_in(app, &login);
             println!("signed in {} by {} (assertion {})", login.name_id, login.binding, login.assertion_id);
             let max_age = ((until - now_ms()) / 1000).max(0) as i64;
-            Response { status: 303, headers: vec![("location".into(), "/".into()), ("set-cookie".into(), clear), ("set-cookie".into(), cookie("sid", &sid, "/", max_age, "Lax", app.secure_cookies))], body: Vec::new() }
+            Response { status: 303, headers: vec![("location".into(), "/".into()), ("set-cookie".into(), clear), ("set-cookie".into(), cookie(SESSION_COOKIE, &sid, "/", max_age, "Lax", app.secure_cookies))], body: Vec::new() }
         }
     }
 }
@@ -1154,16 +1158,16 @@ fn remember_sign_in(app: &App, login: &SamlLogin) -> (String, i64) {
 }
 
 fn logout(app: &App, req: &Request) -> Response {
-    let sid = cookie_value(req, "sid");
+    let sid = cookie_value(req, SESSION_COOKIE);
     if !sid.is_empty() {
         app.sessions.lock().expect("sessions").remove(&sid);
         if let Some(receiver) = app.receiver.lock().expect("receiver").as_ref() { receiver.untrack(&sid); }
     }
-    Response { status: 303, headers: vec![("location".into(), "/".into()), ("set-cookie".into(), cookie("sid", "", "/", 0, "Lax", app.secure_cookies))], body: Vec::new() }
+    Response { status: 303, headers: vec![("location".into(), "/".into()), ("set-cookie".into(), cookie(SESSION_COOKIE, "", "/", 0, "Lax", app.secure_cookies))], body: Vec::new() }
 }
 
 fn current_session(app: &App, req: &Request) -> Option<Held> {
-    let sid = cookie_value(req, "sid");
+    let sid = cookie_value(req, SESSION_COOKIE);
     if sid.is_empty() { return None; }
     let mut sessions = app.sessions.lock().expect("sessions");
     let found = sessions.get(&sid)?;
@@ -1429,7 +1433,7 @@ mod tests {
         assert_eq!(index.by_email("bob@example.com"), vec![second.clone()]);
         let mut out = get("/logout");
         out.method = "POST".into();
-        out.headers.insert("cookie".into(), format!("sid={second}"));
+        out.headers.insert("cookie".into(), format!("{SESSION_COOKIE}={second}"));
         assert_eq!(route(&app, &out).status, 303);
         assert!(!index.contains(&second) && index.contains(&first) && index.contains(&third), "sign-out untracks that session only");
     }
@@ -1575,7 +1579,7 @@ mod tests {
         let app = app();
         let (sid, _) = remember_sign_in(&app, &alice());
         let mut signed_req = get("/");
-        signed_req.headers.insert("cookie".into(), format!("sid={sid}"));
+        signed_req.headers.insert("cookie".into(), format!("{SESSION_COOKIE}={sid}"));
         let signed = html(route(&app, &signed_req));
         assert!(signed.contains("role=\"tab\" href=\"/\" aria-selected=\"true\" aria-current=\"page\">Identity</a>"), "the first tab's accessible name is Identity: {signed}");
         assert!(signed.contains("CAEP &amp; RISC events") && signed.contains(">Policy enforcement</a>"), "{signed}");
@@ -1686,7 +1690,7 @@ mod tests {
     fn http_get(port: u16, path: &str, sid: Option<&str>) -> std::io::Result<(u16, String)> {
         let mut stream = TcpStream::connect(("127.0.0.1", port))?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let cookie = sid.map(|s| format!("cookie: sid={s}\r\n")).unwrap_or_default();
+        let cookie = sid.map(|s| format!("cookie: {SESSION_COOKIE}={s}\r\n")).unwrap_or_default();
         stream.write_all(format!("GET {path} HTTP/1.1\r\nhost: x\r\n{cookie}\r\n").as_bytes())?;
         let mut out = Vec::new();
         stream.read_to_end(&mut out)?;
@@ -1893,7 +1897,7 @@ mod tests {
             let mut req = get(path);
             req.method = method.into();
             if let Some(sid) = sid {
-                req.headers.insert("cookie".into(), format!("sid={sid}"));
+                req.headers.insert("cookie".into(), format!("{SESSION_COOKIE}={sid}"));
             }
             req
         }
@@ -2076,7 +2080,7 @@ mod tests {
             req.method = method.into();
             req.query = query;
             if !sid.is_empty() {
-                req.headers.insert("cookie".into(), format!("sid={sid}"));
+                req.headers.insert("cookie".into(), format!("{SESSION_COOKIE}={sid}"));
             }
             let answer = route(app, &req);
             (answer.status, String::from_utf8(answer.body).unwrap(), answer.headers)
