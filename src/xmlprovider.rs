@@ -200,6 +200,11 @@ fn to_xml(el: &Elem, out: &mut String) {
 /// and, when given, a KeyInfo holding exactly the EncryptedKey the policy read.
 pub(crate) fn encrypted_data_xml(data: &Elem, encrypted_key: Option<&Elem>) -> String {
     let mut shaped = data.clone();
+    // The caller has already read Type and puts the plaintext back itself, so
+    // bergshamra is handed opaque content: it then returns the decrypted
+    // octets exactly, never a document it rewrote around them.
+    shaped.attrs.retain(|(name, _)| name != "Type" && name != "MimeType");
+    shaped.attrs.push(("MimeType".to_string(), "application/octet-stream".to_string()));
     shaped.children.retain(|c| !(c.ns == NS_DSIG && c.name == "KeyInfo"));
     if let Some(key) = encrypted_key {
         let key_info = Elem { ns: NS_DSIG.to_string(), name: "KeyInfo".to_string(), attrs: Vec::new(), children: vec![key.clone()], text: String::new() };
@@ -213,7 +218,12 @@ pub(crate) fn encrypted_data_xml(data: &Elem, encrypted_key: Option<&Elem>) -> S
 
 fn decrypt_with(manager: KeysManager, xml: &str) -> Option<Vec<u8>> {
     let ctx = EncContext::new(manager).with_disable_cipher_reference(true);
-    bergshamra::decrypt_to_bytes(&ctx, xml).ok()
+    let r = bergshamra::decrypt_to_bytes(&ctx, xml);
+    #[cfg(test)]
+    if let Err(e) = &r {
+        eprintln!("TEMP-DECRYPT {e} :: {xml}");
+    }
+    r.ok()
 }
 
 /// Decrypts an EncryptedData (from [`encrypted_data_xml`], with its
