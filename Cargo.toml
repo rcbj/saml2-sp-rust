@@ -60,8 +60,9 @@ url = "2"
 # algorithm table (src/cryptotable.rs) marked `standard` to it.
 bergshamra = { version = "=0.12.3", default-features = false, features = ["rustcrypto", "post-quantum"] }
 # The standard JOSE library (MIT OR Apache-2.0), RustCrypto backends only,
-# never OpenSSL: src/joseprovider.rs.
-josekit = { version = "=0.11.1", default-features = false, features = ["rsa-rustcrypto", "ec-rustcrypto", "ed25519-dalek", "ed448-goldilocks-plus"] }
+# never OpenSSL (josekit needs a Rust backend for every algorithm it has,
+# so every one is enabled; this crate verifies JWS only): src/joseprovider.rs.
+josekit = { version = "=0.11.1", default-features = false, features = ["aes-cbc-hmac-rustcrypto", "aes-gcm-rustcrypto", "aes-kw-rustcrypto", "ec-rustcrypto", "ed25519-dalek", "ed448-goldilocks-plus", "hmac-rustcrypto", "pbkdf2-rustcrypto", "rsa-rustcrypto", "x25519-dalek", "x448-goldilocks-plus"] }
 x509-parser = "0.18"
 # The embedded iya-sts PEP (the `pep` feature; iya-sts#1206).
 iya-pep = { version = "0.1.0", optional = true }

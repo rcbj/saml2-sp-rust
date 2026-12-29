@@ -1231,16 +1231,22 @@ version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "84743b287035bddc457d0eb0f826166433eaf8ec9fc0af015151baf48bcd42a5"
 dependencies = [
+ "aes",
+ "aes-gcm",
+ "aes-kw",
  "anyhow",
  "base64 0.22.1",
+ "cbc",
  "ed25519-dalek",
  "ed448-goldilocks-plus",
  "flate2",
  "getrandom 0.4.3",
+ "hmac",
  "k256",
  "p256",
  "p384",
  "p521",
+ "pbkdf2",
  "pkcs8",
  "regex",
  "rsa",
@@ -1248,8 +1254,10 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "subtle",
  "thiserror",
  "time",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -2061,6 +2069,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "aes-kw",
+ "anyhow",
  "base64 0.23.1",
  "bergshamra",
  "cbc",
