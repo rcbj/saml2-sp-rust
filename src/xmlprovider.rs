@@ -198,6 +198,24 @@ fn to_xml(el: &Elem, out: &mut String) {
 
 /// An `xenc:EncryptedData` for bergshamra: its EncryptionMethod and CipherData,
 /// and, when given, a KeyInfo holding exactly the EncryptedKey the policy read.
+/// A ConcatKDFParams bit string of no octets is `00` (its padding count
+/// alone), and XML Encryption 1.1 section 5.4.1 puts no octets of it into
+/// OtherInfo. bergshamra 0.12.3 strips the padding octet only from a longer
+/// string, so the empty one is handed to it as the empty attribute, which it
+/// reads as no octets. The padding count has been checked to be 0 already.
+fn empty_bit_strings(elem: &mut Elem) {
+    if elem.ns == crate::xml::NS_XENC11 && elem.name == "ConcatKDFParams" {
+        for (name, value) in elem.attrs.iter_mut() {
+            if matches!(name.as_str(), "AlgorithmID" | "PartyUInfo" | "PartyVInfo") && value == "00" {
+                value.clear();
+            }
+        }
+    }
+    for child in elem.children.iter_mut() {
+        empty_bit_strings(child);
+    }
+}
+
 pub(crate) fn encrypted_data_xml(data: &Elem, encrypted_key: Option<&Elem>) -> String {
     let mut shaped = data.clone();
     // The caller has already read Type and puts the plaintext back itself, so
@@ -207,7 +225,9 @@ pub(crate) fn encrypted_data_xml(data: &Elem, encrypted_key: Option<&Elem>) -> S
     shaped.attrs.push(("MimeType".to_string(), "application/octet-stream".to_string()));
     shaped.children.retain(|c| !(c.ns == NS_DSIG && c.name == "KeyInfo"));
     if let Some(key) = encrypted_key {
-        let key_info = Elem { ns: NS_DSIG.to_string(), name: "KeyInfo".to_string(), attrs: Vec::new(), children: vec![key.clone()], text: String::new() };
+        let mut key = key.clone();
+        empty_bit_strings(&mut key);
+        let key_info = Elem { ns: NS_DSIG.to_string(), name: "KeyInfo".to_string(), attrs: Vec::new(), children: vec![key], text: String::new() };
         let at = shaped.children.iter().position(|c| c.name == "CipherData").unwrap_or(shaped.children.len());
         shaped.children.insert(at, key_info);
     }
@@ -218,12 +238,7 @@ pub(crate) fn encrypted_data_xml(data: &Elem, encrypted_key: Option<&Elem>) -> S
 
 fn decrypt_with(manager: KeysManager, xml: &str) -> Option<Vec<u8>> {
     let ctx = EncContext::new(manager).with_disable_cipher_reference(true);
-    let r = bergshamra::decrypt_to_bytes(&ctx, xml);
-    #[cfg(test)]
-    if let Err(e) = &r {
-        eprintln!("TEMP-DECRYPT {e} :: {xml}");
-    }
-    r.ok()
+    bergshamra::decrypt_to_bytes(&ctx, xml).ok()
 }
 
 /// Decrypts an EncryptedData (from [`encrypted_data_xml`], with its
