@@ -58,11 +58,8 @@ pub fn default_events_requested() -> Vec<String> {
 }
 
 /// Events that end the local sessions they name.
-/// The events that end the local sessions they are about (`end_on`).
-/// `credential-change`, `token-claims-change` and `identifier-changed` are
-/// here since #87: the session was signed in on what changed.
 pub fn default_ending_events() -> Vec<String> {
-    ["session_revoked", "credential_change", "token_claims_change", "account_disabled", "account_purged", "credential_compromise", "sessions_revoked", "identifier_changed"]
+    ["session_revoked", "account_disabled", "account_purged", "credential_compromise", "sessions_revoked"]
         .into_iter().map(event).map(str::to_string).collect()
 }
 

@@ -25,7 +25,7 @@ This library keeps no OAuth tokens. It keeps two kinds of state in the process. 
 
 ## Sealed entries
 
-An entry is `{"v":1,"kid","nonce","ct"}`, AES-256-GCM from RustCrypto `aes-gcm`, with a fresh 12-byte nonce per write. The additional authenticated data is `iya-token-cache/v1`, the namespace (`saml2-sp/sessions`), the hashed slot and the `kid`, each length-prefixed. An entry that does not open is deleted and treated as absent. The index's API is unchanged. `sealed_entries()` returns the stored text, for a test that checks that nothing is held in the clear.
+An entry is `{"v":1,"kid","nonce","ct"}`, AES-256-GCM from RustCrypto `aes-gcm`, with a fresh 12-byte nonce per write. The additional authenticated data is `iya-token-cache/v1`, the namespace (`saml2-sp/sessions`), the hashed slot and the `kid`, each length-prefixed. An entry that is malformed or fails authentication is deleted and treated as absent. An entry whose key is not available is a miss and is kept. The index's API is unchanged. `sealed_entries()` returns the stored text, for a test that checks that nothing is held in the clear.
 
 ## Shared Signals
 
@@ -34,13 +34,13 @@ An entry is `{"v":1,"kid","nonce","ct"}`, AES-256-GCM from RustCrypto `aes-gcm`,
 | Event | What ends |
 |---|---|
 | CAEP `session-revoked` | The identity provider session it names (only the person's, when it names the person too). Otherwise every session of the person |
-| CAEP `credential-change`, `token-claims-change` | Every session of the person. New in this release (#87): the session was signed in on what changed |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | Every session of the person |
-| RISC `identifier-changed` | Every session of the person. New in this release, and acted on when the stream delivers it |
+
+An application that wants `credential-change`, `token-claims-change` or `identifier-changed` to end sessions as well adds them to `end_on`. The default list is unchanged, so an upgrade ends nothing it did not end before. The session index has no idle timeout. A record ends at its own expiry, as before.
 
 ## State of the application's own
 
-An application that keeps its sessions in a store several processes share can use the same building blocks. `SealedCache` takes a `CacheBackend`: `MemoryBackend`, or your Redis or SQL store with an optional `compare_and_set`. It also takes a `CacheKeyProvider`: `MemoryKeyProvider`, `StaticKeyProvider` for several processes with rotation by `kid`, or your KMS. `Lifetimes` sets the idle and absolute limits (24 hours and 30 days by default, `0` for off). This crate never depends on a KMS or store SDK.
+An application that keeps its sessions in a store several processes share can use the same building blocks. `SealedCache` takes a `CacheBackend`: `MemoryBackend`, or your Redis or SQL store with an optional `compare_and_set`. It also takes a `CacheKeyProvider`: `MemoryKeyProvider`, `StaticKeyProvider` for several processes with rotation by `kid`, or your KMS. `by_id` answers `Ok(None)` for an unknown `kid` and `Err` when the KMS is down. Either is a miss that keeps the entry; only a malformed or unauthenticated entry is deleted. Each entry carries a random generation, and the version a read reports combines it with your store's version. So a compare-and-set cannot land on an entry that was deleted and created again, even in a store whose versions restart at 1. `Lifetimes` sets the idle and absolute limits (24 hours and 30 days by default, `0` for off). This crate never depends on a KMS or store SDK.
 
 ## Wiping
 

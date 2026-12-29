@@ -65,7 +65,7 @@ The receiver discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:893
 
 ## Session and replay state
 
-The Shared Signals receiver's session index is sealed in memory (AES-256-GCM under a random key held only in this process), and every record is found by HMACs of its local session id, person, email and identity provider session. The replay cache keys assertions by an HMAC of their id. `credential-change`, `token-claims-change` and `identifier-changed` now end sessions too. Nothing new needs configuring. Every default and option is in [Session and replay state security](docs/token-cache.md).
+The Shared Signals receiver's session index is sealed in memory (AES-256-GCM under a random key held only in this process), and every record is found by HMACs of its local session id, person, email and identity provider session. The replay cache keys assertions by an HMAC of their id. The events that end sessions by default are unchanged. Nothing new needs configuring. Every default and option is in [Session and replay state security](docs/token-cache.md).
 
 ## Embedded PEP (features `pep` and `local`)
 
