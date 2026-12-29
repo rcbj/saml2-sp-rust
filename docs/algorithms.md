@@ -4,9 +4,28 @@ title: Signature and encryption algorithms
 
 # Signature and encryption algorithms
 
+## Providers
+
+Every algorithm on this page is done by one provider, chosen in one place, the algorithm table `src/cryptotable.rs`:
+
+- **bergshamra** 0.12.3 (BSD-2-Clause), on its RustCrypto provider, does XML Signature (canonicalization, Reference digests, SignatureValue, the HTTP-Redirect query signature) and XML Encryption (key transport, key agreement, content decryption). It is run in its strictest modes: only the identity provider's configured keys (`trusted_keys_only`; a KeyInfo certificate is never trusted), the reference-position check against signature wrapping (`strict_verification`), every Reference digest computed locally, and a document that carries one ID twice is refused. The element this library reads next is the subtree bergshamra reports it verified.
+- **josekit** 0.11.1 (MIT OR Apache-2.0), with its RustCrypto backends and without OpenSSL, parses every compact JWS (the header, `alg`, the signing input) and verifies the classic algorithms.
+- **This crate** (`iya` in the table) does what no released version of either library supports yet, behind the same interfaces: its post-quantum and composite JWS verifier is a josekit `JwsVerifier`, and its ML-KEM key transport hands the content key to bergshamra, which decrypts the content.
+
+| Algorithm | Provider | Why not the standard library yet |
+|---|---|---|
+| `Ed25519` (JWS) | this crate | josekit 0.11.1 accepts only the `EdDSA` name, not RFC 9864's `Ed25519` |
+| `ML-DSA-44`/`-65`/`-87`, `SLH-DSA-SHA2-128s`, `SLH-DSA-SHAKE-128s` (JWS) | this crate | josekit 0.11.1 has no post-quantum JWS |
+| every composite `ML-DSA-*-*` (JWS) | this crate | josekit 0.11.1 has no composite JWS (the draft is not an RFC) |
+| `http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-128s` (signed by the library) | this crate | bergshamra 0.12.3 has no SHAKE SLH-DSA XML method |
+| `http://www.w3.org/2026/08/xmldsig-more#ml-kem-512`/`768`/`1024` key transport | this crate (the key), bergshamra (the content) | bergshamra 0.12.3 has no ML-KEM in XML Encryption |
+| everything else on this page | bergshamra (XML) or josekit (JWS) | |
+
+What an algorithm is allowed to do is decided above both providers and is the same for either: the allow-lists, RSA of 2048 bits or more, the key chosen from the configuration or the JWKS and never from the message, `crit` refused, one Reference to the element consumed, the AES-CBC switch and the one decryption error. Base64url segments are decoded strictly. Moving a row to the standard library is a change of that row, a run of the vectors below, and the deletion of the code it no longer reaches; `cryptotable::tests` lists every `iya` row with what is missing. `src/provider_concurrency_test.rs` verifies and decrypts with both providers at once from threads released together.
+
 ## Signature algorithms
 
-`src/sigalg.rs` (JWS) and `src/xmlsigalg.rs` (XML Signature) verify every signature iya-sts can put on what this service provider receives. The algorithm comes from the library's own list and must fit the key; it is never taken on trust from the token. Security Event Tokens go through `verify_compact_jws`, which accepts `JWS_ALGORITHMS`. XML signatures on the Response, the assertion and the ArtifactResponse go through the same check, which accepts `XML_METHODS` by exact URI against the identity provider's certificates from its metadata or the configuration. A KeyInfo certificate is never trusted on its own.
+This library verifies every signature iya-sts can put on what this service provider receives. The algorithm comes from the library's own list and must fit the key; it is never taken on trust from the token. Security Event Tokens go through `verify_compact_jws`, which accepts `JWS_ALGORITHMS`. XML signatures on the Response, the assertion and the ArtifactResponse go through the same check, which accepts `XML_METHODS` by exact URI against the identity provider's certificates from its metadata or the configuration. A KeyInfo certificate is never trusted on its own.
 
 ### Verified
 
@@ -53,7 +72,7 @@ title: Signature and encryption algorithms
 - **Refused.** A token with no `alg`, `none`, `HS256`/`HS384`/`HS512`, `Ed448`, `ESP256`/`ESP384`/`ESP512` and any other name not in the table; a `crit` header; any XML SignatureMethod not in the table, SHA-1 included. The XML digest must be SHA-256, SHA-384 or SHA-512.
 - **Canonicalization.** A Reference that lists no canonicalization Transform (none at all, or only `enveloped-signature`) is serialized with inclusive Canonical XML 1.0, as XML Signature section 4.4.3.2 requires. Exclusive C14N and inclusive C14N 1.0, with or without comments, are accepted.
 - **iya-sts ECDSA assertions (rcbj/iya-sts#2692).** Until that defect is fixed, an ECDSA-signed assertion from iya-sts fails its digest once it is nested in a Response, because iya-sts omits the exclusive-c14n Transform and the nested assertion picks up `xmlns:samlp` under inclusive C14N. A signed Response, or an ECDSA assertion on its own, verifies. This library follows XML Signature and does not work around it.
-- **Runtime.** RustCrypto crates do the cryptography (all MIT OR Apache-2.0 unless noted): `rsa` 0.10, `p256`/`p384`/`p521`/`k256` 0.14, `ed25519-dalek` 3 (BSD-3-Clause), `ed448-goldilocks` pinned `=0.14.0-pre.15` (a pre-release, but the only Ed448 crate for `signature` 3), `ml-dsa` 0.1.3, `slh-dsa` 0.2.0, `sha2` 0.11, `shake` 0.1 and `signature` 3; `x509-parser` 0.18 reads certificates and `ua-cryptography-xml-c14n` (MIT) canonicalizes. The minimum supported Rust version is 1.89 (`rust-version` in `Cargo.toml`): `aes` 0.9 (assertion decryption) needs 1.89, and `sha2` 0.11 and the `icu_*` 2.4 crates under `url` need 1.88. CI builds with the current stable `rust:1` image.
+- **Runtime.** bergshamra 0.12.3 (BSD-2-Clause) and josekit 0.11.1 (MIT OR Apache-2.0) are the standard libraries (see [Providers](#providers)); underneath them and in this crate's own code RustCrypto crates do the cryptography (all MIT OR Apache-2.0 unless noted): `rsa` 0.10, `p256`/`p384`/`p521`/`k256` 0.14, `ed25519-dalek` 3 (BSD-3-Clause), `ed448-goldilocks` pinned `=0.14.0-pre.15` (a pre-release, but the only Ed448 crate for `signature` 3), `ml-dsa` 0.1.3, `slh-dsa` 0.2.0, `sha2` 0.11, `shake` 0.1 and `signature` 3; `x509-parser` 0.18 reads certificates and `ua-cryptography-xml-c14n` (MIT) canonicalizes. The minimum supported Rust version is 1.89 (`rust-version` in `Cargo.toml`): `aes` 0.9 (assertion decryption) needs 1.89, and `sha2` 0.11 and the `icu_*` 2.4 crates under `url` need 1.88. CI builds with the current stable `rust:1` image.
 - **Interop.** `src/sig_interop_test.rs` runs the vectors made by iya-sts's own signer (`src/tests/sig_interop/`) through `verify_compact_jws`, the XML signature check and `validate_response`: every valid vector verifies and every altered one, or one with the wrong certificate, fails. `every_listed_jws_algorithm_has_a_vector_that_verifies` and `every_listed_xml_method_has_a_vector_that_verifies` fail if an allowed algorithm has no passing vector.
 
 ### Signed by the library

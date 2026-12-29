@@ -18,6 +18,7 @@
 //! Every failure once the algorithms are known is the one error
 //! [`DECRYPT_FAILED`], so the answer says nothing about which step failed.
 
+use rsa::PrivateKey as RsaPrivateKey;
 use sha2::{Sha256, Sha384, Sha512};
 
 use crate::cryptotable::{self, Kind, Provider};
