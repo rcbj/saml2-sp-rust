@@ -36,7 +36,7 @@ fn signed_id(xml: &str) -> String {
 
 #[test]
 fn standard_and_iya_algorithms_verify_and_decrypt_in_parallel() {
-    let jws: Vec<(String, Value)> = ["ES256", "RS256", "ML-DSA-44", "ML-DSA-65-ES256"].iter().map(|alg| (alg.to_string(), load(&format!("sig_interop/jws/{alg}.json")))).collect();
+    let jws: Vec<(String, Value)> = ["ES256", "RS256", "ML-DSA-44", "ML-DSA-65-ES256-draft07"].iter().map(|alg| (alg.to_string(), load(&format!("sig_interop/jws/{alg}.json")))).collect();
     let xml: Vec<Value> = ["rsa-sha256", "ecdsa-sha256", "ml-dsa-44"].iter().map(|m| load(&format!("sig_interop/xml/{m}.json"))).collect();
     let enc: Vec<Value> = ["enc-rsa__aes256-gcm__rsa-oaep", "ml-kem-768__aes256-gcm"].iter().map(|f| load(&format!("outbound/xmlenc/{f}.json"))).collect();
     // Mixed on purpose: some of each provider.

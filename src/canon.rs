@@ -73,6 +73,9 @@ fn find_id<'a, 'b>(doc: &'a Document<'b>, id: &str) -> Option<Node<'a, 'b>> {
 /// Verifies the enveloped signature of the element with `element_id`.
 /// `Ok(None)` means the element is not signed. `Ok(Some(xml))` is its exclusive
 /// canonical form with that signature removed, so a nested signature remains.
+/// The most ds:Signature elements a SAML message may carry.
+const MAX_SIGNATURES: usize = 3;
+
 pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], what: &str) -> Result<Option<String>, SamlError> {
     if has_doctype(xml) {
         return Err(err("xml", format!("{what} carries a DOCTYPE or an entity declaration, which SAML never needs")));
@@ -90,6 +93,12 @@ pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], w
         return Err(err("validation", format!("<{}> has more than one <Signature>", element.tag_name().name())));
     }
     let signature = signatures[0];
+    // bergshamra verifies every ds:Signature in the document; a SAML message
+    // carries at most MAX_SIGNATURES (ArtifactResponse, Response, assertion).
+    let all = doc.descendants().filter(|n| same(*n, NS_DSIG, "Signature")).count();
+    if all > MAX_SIGNATURES {
+        return Err(err("signature", format!("{what} is in a message with {all} signatures; at most {MAX_SIGNATURES} are accepted")));
+    }
     let signed_info = direct_children(signature, NS_DSIG, "SignedInfo");
     if signed_info.len() != 1 {
         return Err(err("signature", format!("{what}'s signature has no SignedInfo")));
@@ -100,6 +109,12 @@ pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], w
         return Err(err("signature", format!("{what}'s signature uses the canonicalization {}, which is refused", or_none(&c14n_method))));
     }
     let sig_alg = algorithm_of(signed_info, "SignatureMethod");
+    // A SignatureMethod carries no parameters here: no HMAC output length,
+    // and post-quantum XML signatures require the empty context.
+    let methods = direct_children(signed_info, NS_DSIG, "SignatureMethod");
+    if methods.len() != 1 || methods[0].children().any(|c| c.is_element()) {
+        return Err(err("signature", format!("{what}'s SignatureMethod carries parameters, which are refused: post-quantum XML signatures require the empty context")));
+    }
     if !xmlsigalg::is_method(&sig_alg) {
         return Err(err("signature", format!("{what}'s signature uses {}, which is refused (accepted: {}; SHA-1 is not)", or_none(&sig_alg), xmlsigalg::XML_METHOD_NAMES)));
     }

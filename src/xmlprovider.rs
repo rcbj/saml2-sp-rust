@@ -57,7 +57,7 @@ fn certificate_keys(certs: &[Vec<u8>]) -> Vec<Key> {
 }
 
 fn local(doc: &uppsala::Document<'_>, id: NodeId) -> Option<(String, String)> {
-    let (_, ns, name) = doc.element_qname_parts(id)?;
+    let (ns, _, name) = doc.element_qname_parts(id)?;
     Some((ns.unwrap_or("").to_string(), name.to_string()))
 }
 
