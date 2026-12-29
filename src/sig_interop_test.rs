@@ -309,7 +309,7 @@ fn a_message_with_too_many_signatures_is_refused() {
     let document = document_of(&vector);
     let junk = format!("<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:Reference URI=\"#{}\"/></ds:SignedInfo></ds:Signature>", signed_id(&document));
     let at = document.rfind("</").unwrap();
-    let crowded = format!("{}{}{}", &document[..at], junk.repeat(50), &document[at..]);
+    let crowded = format!("{}<x:Junk xmlns:x=\"urn:example:junk\">{}</x:Junk>{}", &document[..at], junk.repeat(50), &document[at..]);
     let e = check_xml(&crowded, cert_of(&vector)).err().unwrap();
     assert_eq!(e.code, "signature", "{e}");
     assert!(e.message.contains("at most"), "{e}");
