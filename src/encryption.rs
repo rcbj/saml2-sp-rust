@@ -301,10 +301,10 @@ fn cipher_value(el: &Elem) -> Option<Vec<u8>> {
 /// How the content key is obtained, read from the EncryptedKey before any
 /// key is used. A refusal here names the algorithm (public information).
 enum Transport {
-    /// RSA-OAEP: bergshamra (cryptotable.rs).
-    Oaep,
+    /// RSA-OAEP: bergshamra unwraps the content key (cryptotable.rs).
+    Oaep { method: &'static str, digest: Option<String>, mgf: Option<String>, blob: Vec<u8> },
     /// ECDH-ES with ConcatKDF and AES key wrap: bergshamra.
-    Ecdh,
+    Ecdh { curve: String, point: Vec<u8>, other: [Vec<u8>; 3], kw: String, wrapped: Vec<u8> },
     /// ML-KEM with HKDF: this crate's own code derives the content key.
     MlKem { level: u16, prf: H, info: Vec<u8>, len: usize, ct: Vec<u8> },
 }
@@ -313,10 +313,33 @@ impl Transport {
     /// The key transport row of the algorithm table.
     fn uri<'a>(&self, method: &'a str) -> &'a str {
         match self {
-            Transport::Ecdh => ECDH_ES,
+            Transport::Ecdh { .. } => ECDH_ES,
             _ => method,
         }
     }
+}
+
+/// The RSA-OAEP parameters of an EncryptedKey's EncryptionMethod. Only one
+/// allow-listed ds:DigestMethod and, for xmlenc11#rsa-oaep only, one
+/// allow-listed xenc11:MGF may be there; any other child (an OAEPparams, an
+/// MGF under rsa-oaep-mgf1p, a second DigestMethod) is refused, so the
+/// provider is never handed a parameter the policy has not read.
+fn oaep_params(method: Option<&Elem>, alg: &str) -> Result<(Option<String>, Option<String>), SamlError> {
+    let (mut digest, mut mgf) = (None, None);
+    for c in method.map(|m| m.children.as_slice()).unwrap_or(&[]) {
+        if c.ns == NS_DSIG && c.name == "DigestMethod" && digest.is_none() {
+            let uri = c.attr_or("Algorithm");
+            oaep_digest(uri).ok_or_else(|| refused(format!("the OAEP digest {uri} is not supported")))?;
+            digest = Some(uri.to_string());
+        } else if alg == OAEP11 && c.ns == NS_XENC11 && c.name == "MGF" && mgf.is_none() {
+            let uri = c.attr_or("Algorithm");
+            oaep_mgf(uri).ok_or_else(|| refused(format!("the OAEP mask generation function {uri} is not supported")))?;
+            mgf = Some(uri.to_string());
+        } else {
+            return Err(refused(format!("the key transport {alg} carries a <{}> that is not accepted; only one DigestMethod and, for xmlenc11#rsa-oaep, one MGF are", c.name)));
+        }
+    }
+    Ok((digest, mgf))
 }
 
 fn transport_of(encrypted_key: &Elem, key_len: usize) -> Result<Transport, SamlError> {
@@ -326,22 +349,9 @@ fn transport_of(encrypted_key: &Elem, key_len: usize) -> Result<Transport, SamlE
     let blob = cipher_value(encrypted_key);
     match alg {
         OAEP_MGF1P | OAEP11 => {
-            if let Some(method) = method {
-                if let Some(dm) = one(method, NS_DSIG, "DigestMethod")? {
-                    let uri = dm.attr_or("Algorithm");
-                    oaep_digest(uri).ok_or_else(|| refused(format!("the OAEP digest {uri} is not supported")))?;
-                }
-                // rsa-oaep-mgf1p fixes MGF1 with SHA-1; xmlenc11#rsa-oaep names it (default SHA-1).
-                if alg == OAEP11 {
-                    if let Some(m) = one(method, NS_XENC11, "MGF")? {
-                        let uri = m.attr_or("Algorithm");
-                        if !uri.is_empty() {
-                            oaep_mgf(uri).ok_or_else(|| refused(format!("the OAEP mask generation function {uri} is not supported")))?;
-                        }
-                    }
-                }
-            }
-            Ok(Transport::Oaep)
+            let (digest, mgf) = oaep_params(method, alg)?;
+            let method = if alg == OAEP11 { OAEP11 } else { OAEP_MGF1P };
+            Ok(Transport::Oaep { method, digest, mgf, blob: blob.unwrap_or_default() })
         }
         "http://www.w3.org/2001/04/xmlenc#kw-aes128" | "http://www.w3.org/2001/04/xmlenc#kw-aes192" | "http://www.w3.org/2001/04/xmlenc#kw-aes256" => {
             let agreement = one(encrypted_key, NS_DSIG, "KeyInfo")?
@@ -359,14 +369,17 @@ fn transport_of(encrypted_key: &Elem, key_len: usize) -> Result<Transport, SamlE
             if digest != "http://www.w3.org/2001/04/xmlenc#sha256" {
                 return Err(refused(format!("the ConcatKDF digest {} is not supported; only SHA-256 is", if digest.is_empty() { "(none)" } else { digest })));
             }
-            for name in ["AlgorithmID", "PartyUInfo", "PartyVInfo"] {
-                hex_bits(params.attr_or(name)).ok_or_else(|| refused(format!("ConcatKDFParams {name} is not a whole-octet hex bit string")))?;
+            let mut other: [Vec<u8>; 3] = Default::default();
+            for (at, name) in ["AlgorithmID", "PartyUInfo", "PartyVInfo"].iter().enumerate() {
+                other[at] = hex_bits(params.attr_or(name)).ok_or_else(|| refused(format!("ConcatKDFParams {name} is not a whole-octet hex bit string")))?;
             }
-            child(agreement, NS_XENC, "OriginatorKeyInfo")
+            let ec = child(agreement, NS_XENC, "OriginatorKeyInfo")
                 .and_then(|o| child(o, NS_DSIG, "KeyValue"))
                 .and_then(|k| child(k, NS_DSIG11, "ECKeyValue"))
                 .ok_or_else(|| refused("ECDH-ES without the originator's ECKeyValue is not supported"))?;
-            Ok(Transport::Ecdh)
+            let curve = child(ec, NS_DSIG11, "NamedCurve").map(|c| c.attr_or("URI").to_string()).unwrap_or_default();
+            let point = child(ec, NS_DSIG11, "PublicKey").and_then(|p| b64_decode(&p.text).ok()).unwrap_or_default();
+            Ok(Transport::Ecdh { curve, point, other, kw: alg.to_string(), wrapped: blob.unwrap_or_default() })
         }
         ML_KEM_512 | ML_KEM_768 | ML_KEM_1024 => {
             let level = match alg {
@@ -407,10 +420,13 @@ fn hkdf(prf: H, ikm: &[u8], info: &[u8], len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The content key of an `Iya` key transport row: ML-KEM decapsulation and
-/// HKDF, this crate's own code.
+/// The content key: unwrapped by bergshamra for a `Standard` key transport
+/// row (RSA-OAEP, ECDH-ES), derived by this crate's own code for an `Iya`
+/// one (ML-KEM decapsulation and HKDF). Its length is checked by the caller.
 fn content_key(transport: &Transport, key: &DecryptionKey) -> Option<Vec<u8>> {
     match (transport, key) {
+        (Transport::Oaep { method, digest, mgf, blob }, DecryptionKey::Rsa(_)) => xmlprovider::unwrap_oaep(key, method, digest.as_deref(), mgf.as_deref(), blob),
+        (Transport::Ecdh { curve, point, other, kw, wrapped }, DecryptionKey::Ec(_)) => xmlprovider::unwrap_ecdh(key, curve, point, other, kw, wrapped),
         (Transport::MlKem { level, prf, info, len, ct }, DecryptionKey::MlKem { level: own, seed }) if level == own => {
             let ss = mlkem_decaps(*level, seed, ct)?;
             hkdf(*prf, &ss, info, *len)
@@ -435,29 +451,25 @@ pub(crate) fn decrypt_element(encrypted: &Elem, keys: &[DecryptionKey], allow_cb
         return Err(refused("the content is encrypted and this service provider has no decryption key"));
     }
     cipher_value(data).ok_or_else(failed)?;
-    // The provider is the algorithm table's (cryptotable.rs): bergshamra
-    // decrypts the content always, and the content key too unless the key
-    // transport is an `Iya` row, whose content key this crate derives.
+    // The content key comes from the algorithm table's provider for the key
+    // transport (cryptotable.rs); it must be exactly the content cipher's key
+    // length, and bergshamra then decrypts the content with it alone.
     let transport_method = one(encrypted_key, NS_XENC, "EncryptionMethod")?.map(|m| m.attr_or("Algorithm")).unwrap_or("");
-    let standard = cryptotable::provider(Kind::XmlKeyTransport, transport.uri(transport_method)) == Some(Provider::Standard);
-    if standard {
-        let xml = xmlprovider::encrypted_data_xml(data, Some(encrypted_key));
-        for key in keys {
-            if let Some(plain) = xmlprovider::decrypt(&xml, key) {
-                return String::from_utf8(plain).map_err(|_| failed());
-            }
-        }
-        return Err(failed());
-    }
-    let xml = xmlprovider::encrypted_data_xml(data, None);
+    cryptotable::provider(Kind::XmlKeyTransport, transport.uri(transport_method)).ok_or_else(failed)?;
+    let xml = xmlprovider::encrypted_data_xml(data);
     for key in keys {
-        if let Some(content) = content_key(&transport, key) {
-            if content.len() != spec.key_len {
-                continue;
+        let Some(content) = content_key(&transport, key) else { continue };
+        if content.len() != spec.key_len {
+            continue;
+        }
+        if let Some(plain) = xmlprovider::decrypt_with_content_key(&xml, &content) {
+            let plain = String::from_utf8(plain).map_err(|_| failed())?;
+            // The decrypted element is put back as it is; a document of its
+            // own (an XML declaration) is not an element.
+            if plain.trim_start().starts_with("<?xml") {
+                return Err(failed());
             }
-            if let Some(plain) = xmlprovider::decrypt_with_content_key(&xml, &content) {
-                return String::from_utf8(plain).map_err(|_| failed());
-            }
+            return Ok(plain);
         }
     }
     Err(failed())

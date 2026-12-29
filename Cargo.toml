@@ -59,6 +59,9 @@ url = "2"
 # its RustCrypto provider: src/xmlprovider.rs routes every row of the
 # algorithm table (src/cryptotable.rs) marked `standard` to it.
 bergshamra = { version = "=0.12.3", default-features = false, features = ["rustcrypto", "post-quantum"] }
+# The provider types bergshamra's ECDH-ES API takes (EcCurve, KeyAlgorithm);
+# the same crate bergshamra already builds, with the features it selects.
+kryptering = { version = "=0.8.3", default-features = false }
 # The standard JOSE library (MIT OR Apache-2.0), RustCrypto backends only,
 # never OpenSSL (josekit needs a Rust backend for every algorithm it has,
 # so every one is enabled; this crate verifies JWS only): src/joseprovider.rs.

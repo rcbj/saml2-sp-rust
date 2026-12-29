@@ -345,3 +345,54 @@ fn an_ml_kem_encryption_key_is_made_published_and_used() {
     config.insert("encryptionCertificate".into(), vector["recipient_certificate_pem"].clone());
     rejects(ServiceProvider::create(&config, "", None), "config", "not for encryptionPrivateKey");
 }
+
+#[test]
+fn a_content_key_longer_than_the_cipher_needs_is_refused() {
+    let (key, public) = rsa_key();
+    let content_key = [5u8; 32];
+    let wrapped = public.encrypt(&mut rand::rng(), rsa::Oaep::<sha1::Sha1>::new(), &content_key).unwrap();
+    let method = "<xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"/>";
+    let plain = "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"/>";
+    let pad = 16 - plain.len() % 16;
+    let first: [u8; 16] = content_key[..16].try_into().unwrap();
+    // The content is encrypted under the first 16 octets, which a reader
+    // that cut the 32-octet key down to aes128's length would accept.
+    let xml = encrypted_by_hand(plain, "http://www.w3.org/2001/04/xmlenc#aes128-cbc", 16, method, &wrapped, &cbc(&first, plain.as_bytes(), &vec![pad as u8; pad]));
+    let e = decrypt_element(&parse_tree(&xml, "t").unwrap(), &[key], true).unwrap_err();
+    assert_eq!(e.message, DECRYPT_FAILED);
+}
+
+#[test]
+fn oaep_parameters_outside_the_policy_are_refused() {
+    let (key, public) = rsa_key();
+    let content_key = [9u8; 32];
+    let plain = "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a\"/>";
+    let wrapped = public.encrypt(&mut rand::rng(), rsa::Oaep::<sha1::Sha1>::new(), &content_key).unwrap();
+    let ds = "<ds:DigestMethod xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" Algorithm=\"http://www.w3.org/2000/09/xmldsig#sha1\"/>";
+    let methods = [
+        // An MGF under rsa-oaep-mgf1p, which fixes MGF1 with SHA-1.
+        "<xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"><xenc11:MGF xmlns:xenc11=\"http://www.w3.org/2009/xmlenc11#\" Algorithm=\"http://www.w3.org/2009/xmlenc11#mgf1sha1\"/></xenc:EncryptionMethod>".to_string(),
+        // Two DigestMethods.
+        format!("<xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#rsa-oaep\">{ds}{ds}</xenc:EncryptionMethod>"),
+        // An OAEPparams label.
+        "<xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"><xenc:OAEPparams>AAAA</xenc:OAEPparams></xenc:EncryptionMethod>".to_string(),
+    ];
+    for method in methods {
+        let xml = encrypted_by_hand(plain, "http://www.w3.org/2009/xmlenc11#aes256-gcm", 32, &method, &wrapped, &gcm(&content_key, plain.as_bytes()));
+        let e = decrypt_element(&parse_tree(&xml, "t").unwrap(), &[key.clone()], false).unwrap_err();
+        assert_eq!(e.code, "decryption", "{method}: {e}");
+        assert!(e.message.contains("is not accepted"), "{method}: {e}");
+    }
+}
+
+#[test]
+fn a_decrypted_document_is_not_an_element() {
+    let (key, public) = rsa_key();
+    let content_key = [9u8; 32];
+    let plain = "<?xml version=\"1.0\"?><saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a\"/>";
+    let wrapped = public.encrypt(&mut rand::rng(), rsa::Oaep::<sha1::Sha1>::new(), &content_key).unwrap();
+    let method = "<xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"/>";
+    let xml = encrypted_by_hand(plain, "http://www.w3.org/2009/xmlenc11#aes256-gcm", 32, method, &wrapped, &gcm(&content_key, plain.as_bytes()));
+    let e = decrypt_element(&parse_tree(&xml, "t").unwrap(), &[key], false).unwrap_err();
+    assert_eq!(e.message, DECRYPT_FAILED);
+}

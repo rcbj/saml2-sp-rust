@@ -2082,6 +2082,7 @@ dependencies = [
  "iya-pep",
  "josekit",
  "k256",
+ "kryptering",
  "libc",
  "ml-dsa",
  "ml-kem",

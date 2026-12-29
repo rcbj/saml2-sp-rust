@@ -18,6 +18,8 @@
 
 pub(crate) use bergshamra::c14n::C14nMode;
 use bergshamra::dsig::verify::verify_all_document_with_source;
+use bergshamra::crypto::keytransport::KeyTransportAlgorithm as _;
+use bergshamra::crypto::keywrap::KeyWrapAlgorithm as _;
 use bergshamra::keys::loader;
 use bergshamra::xml::{uppsala, NodeId, NodeSet};
 use bergshamra::{DsigContext, EncContext, Key, KeysManager, VerifyResult};
@@ -198,39 +200,15 @@ fn to_xml(el: &Elem, out: &mut String) {
 
 /// An `xenc:EncryptedData` for bergshamra: its EncryptionMethod and CipherData,
 /// and, when given, a KeyInfo holding exactly the EncryptedKey the policy read.
-/// A ConcatKDFParams bit string of no octets is `00` (its padding count
-/// alone), and XML Encryption 1.1 section 5.4.1 puts no octets of it into
-/// OtherInfo. bergshamra 0.12.3 strips the padding octet only from a longer
-/// string, so the empty one is handed to it as the empty attribute, which it
-/// reads as no octets. The padding count has been checked to be 0 already.
-fn empty_bit_strings(elem: &mut Elem) {
-    if elem.ns == crate::xml::NS_XENC11 && elem.name == "ConcatKDFParams" {
-        for (name, value) in elem.attrs.iter_mut() {
-            if matches!(name.as_str(), "AlgorithmID" | "PartyUInfo" | "PartyVInfo") && value == "00" {
-                value.clear();
-            }
-        }
-    }
-    for child in elem.children.iter_mut() {
-        empty_bit_strings(child);
-    }
-}
-
-pub(crate) fn encrypted_data_xml(data: &Elem, encrypted_key: Option<&Elem>) -> String {
+pub(crate) fn encrypted_data_xml(data: &Elem) -> String {
     let mut shaped = data.clone();
     // The caller has already read Type and puts the plaintext back itself, so
     // bergshamra is handed opaque content: it then returns the decrypted
-    // octets exactly, never a document it rewrote around them.
+    // octets exactly, never a document it rewrote around them. The content
+    // key is handed over alone, so the KeyInfo goes.
     shaped.attrs.retain(|(name, _)| name != "Type" && name != "MimeType");
     shaped.attrs.push(("MimeType".to_string(), "application/octet-stream".to_string()));
     shaped.children.retain(|c| !(c.ns == NS_DSIG && c.name == "KeyInfo"));
-    if let Some(key) = encrypted_key {
-        let mut key = key.clone();
-        empty_bit_strings(&mut key);
-        let key_info = Elem { ns: NS_DSIG.to_string(), name: "KeyInfo".to_string(), attrs: Vec::new(), children: vec![key], text: String::new() };
-        let at = shaped.children.iter().position(|c| c.name == "CipherData").unwrap_or(shaped.children.len());
-        shaped.children.insert(at, key_info);
-    }
     let mut out = String::new();
     to_xml(&shaped, &mut out);
     out
@@ -241,20 +219,63 @@ fn decrypt_with(manager: KeysManager, xml: &str) -> Option<Vec<u8>> {
     bergshamra::decrypt_to_bytes(&ctx, xml).ok()
 }
 
-/// Decrypts an EncryptedData (from [`encrypted_data_xml`], with its
-/// EncryptedKey) with one RSA or EC key, by bergshamra.
-pub(crate) fn decrypt(xml: &str, key: &DecryptionKey) -> Option<Vec<u8>> {
+fn software_key(key: &DecryptionKey) -> Option<(Key, bergshamra::SoftwareKey)> {
     if matches!(key, DecryptionKey::MlKem { .. }) {
         return None;
     }
-    let mut manager = KeysManager::new();
-    manager.add_key(loader::load_pem_auto(key.to_pkcs8_pem().as_bytes(), None).ok()?);
-    decrypt_with(manager, xml)
+    let loaded = loader::load_pem_auto(key.to_pkcs8_pem().as_bytes(), None).ok()?;
+    let software = loaded.software_key().ok()??;
+    Some((loaded, software))
+}
+
+/// Unwraps an RSA-OAEP content key by bergshamra (RSA blinded with the
+/// system RNG). `digest` and `mgf` are the policy's, already allow-listed;
+/// no OAEPparams label is ever passed.
+pub(crate) fn unwrap_oaep(key: &DecryptionKey, method: &str, digest: Option<&str>, mgf: Option<&str>, blob: &[u8]) -> Option<Vec<u8>> {
+    let (_, private) = software_key(key)?;
+    let params = bergshamra::crypto::keytransport::OaepParams { digest_uri: digest.map(str::to_string), mgf_uri: mgf.map(str::to_string), oaep_params: None };
+    bergshamra::crypto::keytransport::from_uri_with_params(method, params).ok()?.decrypt(&private, blob).ok()
+}
+
+/// Unwraps an ECDH-ES content key by bergshamra: the agreement on the
+/// recipient's curve, ConcatKDF with SHA-256 over the policy's OtherInfo
+/// parts (each the bit string after its padding octet, XML Encryption 1.1
+/// section 5.4.1), and AES key unwrap.
+pub(crate) fn unwrap_ecdh(key: &DecryptionKey, curve_uri: &str, point: &[u8], other: &[Vec<u8>; 3], kw: &str, wrapped: &[u8]) -> Option<Vec<u8>> {
+    use kryptering::{EcCurve, KeyAlgorithm};
+    let (loaded, private) = software_key(key)?;
+    let curve = match loaded.data.algorithm() {
+        KeyAlgorithm::Ec(curve) => curve,
+        _ => return None,
+    };
+    let named = match curve {
+        EcCurve::P256 => "urn:oid:1.2.840.10045.3.1.7",
+        EcCurve::P384 => "urn:oid:1.3.132.0.34",
+        EcCurve::P521 => "urn:oid:1.3.132.0.35",
+        _ => return None,
+    };
+    if curve_uri != named {
+        return None;
+    }
+    let z = bergshamra::crypto::keyagreement::ecdh(curve, point, &private).ok()?;
+    let wrap = bergshamra::crypto::keywrap::from_uri(kw).ok()?;
+    let params = bergshamra::crypto::kdf::ConcatKdfParams {
+        digest_uri: Some("http://www.w3.org/2001/04/xmlenc#sha256".to_string()),
+        algorithm_id: Some(other[0].clone()),
+        party_u_info: Some(other[1].clone()),
+        party_v_info: Some(other[2].clone()),
+    };
+    let kek_len = match kw {
+        "http://www.w3.org/2001/04/xmlenc#kw-aes128" => 16,
+        "http://www.w3.org/2001/04/xmlenc#kw-aes192" => 24,
+        _ => 32,
+    };
+    let kek = bergshamra::crypto::kdf::concat_kdf(&z, kek_len, &params).ok()?;
+    wrap.unwrap(&kek, wrapped).ok()
 }
 
 /// Decrypts an EncryptedData (from [`encrypted_data_xml`], without a KeyInfo)
-/// with a content key this crate's own code derived (an `Iya` key transport
-/// row), by bergshamra.
+/// with a content key of exactly the cipher's length, by bergshamra.
 pub(crate) fn decrypt_with_content_key(xml: &str, content_key: &[u8]) -> Option<Vec<u8>> {
     let mut manager = KeysManager::new();
     manager.add_key(loader::load_aes_key(content_key).ok()?);
