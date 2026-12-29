@@ -344,13 +344,14 @@ fn shared_signals() {
     extra.insert("change_type".into(), json!("update"));
     let j2 = stub.put_set(event("credential_change"), json!({"format": "complex", "user": {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:bob"}}), extra, None, "", "");
     rx.poll_once().unwrap();
-    assert_eq!(ended.lock().unwrap().first().map(|v| v.join(",")).as_deref(), Some("L-a1"));
+    let mut first_two: Vec<String> = ended.lock().unwrap().iter().take(2).map(|v| v.join(",")).collect();
+    first_two.sort();
+    assert_eq!(first_two, vec!["L-a1".to_string(), "L-b1".to_string()], "the two events of one poll, in either order");
     let found = seen.lock().unwrap().iter().find(|event| event.jti == j2).cloned();
     let found = found.expect("credential change");
     // credential-change ends the person's sessions since #87.
     assert!(found.ended);
     assert_eq!(found.sessions.join(","), "L-b1");
-    assert_eq!(ended.lock().unwrap().get(1).map(|v| v.join(",")).as_deref(), Some("L-b1"));
     rx.track("L-b2", &login_of("bob", "IDP-B2"), None);
     let j3 = stub.put_set(event("account_disabled"), json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}), Map::new(), None, "", "");
     rx.poll_once().unwrap();
