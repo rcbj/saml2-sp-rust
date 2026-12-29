@@ -248,3 +248,45 @@ fn composite_message_representatives_match_the_signer() {
         assert_eq!(built, vector["composite"]["message_representative_hex"].as_str().unwrap(), "{file}");
     }
 }
+
+/// The same token with the last character of one base64url segment replaced
+/// by the character that differs only in the bits after the last whole octet.
+fn non_canonical(token: &str, segment: usize) -> Option<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut parts: Vec<String> = token.split('.').map(str::to_string).collect();
+    let part = &mut parts[segment];
+    if part.len() % 4 == 0 {
+        return None;
+    }
+    let last = part.pop()?;
+    let value = ALPHABET.iter().position(|c| *c as char == last)?;
+    part.push(ALPHABET[value ^ 1] as char);
+    Some(parts.join("."))
+}
+
+#[test]
+fn base64url_segments_are_decoded_strictly() {
+    for alg in ["ES256", "ML-DSA-44"] {
+        let vector = load(&format!("jws/{alg}.json"));
+        let token = vector["token"].as_str().unwrap();
+        let keys = keys_of(&vector);
+        assert!(verify_compact_jws(token, &keys).is_ok(), "{alg}");
+        for segment in 0..3 {
+            if let Some(altered) = non_canonical(token, segment) {
+                assert!(verify_compact_jws(&altered, &keys).is_err(), "{alg}: segment {segment} with a non-canonical last character verified");
+            }
+        }
+        // A JWK member with a non-canonical last character is not a key.
+        let mut bad = keys.clone();
+        for key in &mut bad {
+            for name in ["x", "n", "pub"] {
+                if let Some(text) = key.get(name).and_then(|v| v.as_str()).map(str::to_string) {
+                    if let Some(altered) = non_canonical(&text, 0) {
+                        key.insert(name.to_string(), Value::String(altered));
+                    }
+                }
+            }
+        }
+        assert!(verify_compact_jws(token, &bad).is_err(), "{alg}: a JWK with a non-canonical member verified");
+    }
+}

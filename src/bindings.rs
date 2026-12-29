@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{err, SamlError};
 use crate::keys::{b64_decode, b64_standard};
 use crate::xml::escape_xml;
-use crate::xmlsigalg::{self, XmlKey};
+use crate::xmlsigalg;
 
 const MAX_INFLATED: usize = 1024 * 1024;
 
@@ -98,7 +98,7 @@ pub(crate) fn redirect_query(param: &str, xml: &str, relay_state: Option<&str>, 
     }
     parts.push(format!("SigAlg={}", uri_escape(method)));
     let signed = parts.join("&");
-    let sig = crate::xmlsign::sign(key, method, signed.as_bytes()).map_err(|e| err("signature", format!("the query string could not be signed: {e}")))?;
+    let sig = crate::xmlprovider::sign_raw(key, method, signed.as_bytes()).map_err(|e| err("signature", format!("the query string could not be signed: {e}")))?;
     Ok(format!("{signed}&Signature={}", uri_escape(&b64_standard(&sig))))
 }
 
@@ -162,11 +162,9 @@ pub(crate) fn read_redirect(raw_query: &str, param: &str, certs: &[Vec<u8>]) -> 
     // type (and ML-DSA / SLH-DSA parameter set), RSA at least
     // sigalg::RSA_MIN_BITS, ECDSA raw r || s or DER. Only the identity
     // provider's configured certificates are tried.
-    for der in certs {
-        let Some(key) = XmlKey::from_certificate(der) else { continue };
-        if xmlsigalg::verify(&key, &sig_alg, data.as_bytes(), &sig_bytes) {
-            return Ok(RedirectMessage { xml, relay_state: relay, signed: true });
-        }
+    // The provider is the algorithm table's (xmlprovider.rs, bergshamra).
+    if crate::xmlprovider::verify_raw(&sig_alg, certs, data.as_bytes(), &sig_bytes) {
+        return Ok(RedirectMessage { xml, relay_state: relay, signed: true });
     }
     Err(err("signature", "the query string signature does not verify against the identity provider's certificate"))
 }
