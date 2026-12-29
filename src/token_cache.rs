@@ -1029,7 +1029,7 @@ mod tests {
         assert!(c.read(&slot).is_none(), "idle too long");
         assert!(backend.raw(&slot).is_none(), "and deleted");
         c.write(&slot, b"b", None);
-        for _ in 0..10 {
+        for _ in 0..11 {
             now.fetch_add(90_000, Ordering::SeqCst);
             assert!(c.read(&slot).is_some());
         }
