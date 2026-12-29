@@ -1,0 +1,47 @@
+---
+title: Session and replay state security
+---
+
+# Session and replay state security
+
+This library keeps no OAuth tokens. It keeps two kinds of state in the process. The **replay cache** holds the SAML assertions it has accepted, until they expire. The Shared Signals receiver's **session index** records which local session belongs to which person, email address and identity provider session. The application's own session (a cookie, a server-side store) belongs to the application. Everything below is in `src/token_cache.rs`, the replay cache and the session index. `token_cache.rs` is the same file in the four Rust client libraries (oidc-caep-risc-rust, gnap-caep-risc-rust, saml2-sp-rust, wsfed-caep-rust).
+
+**A fresh install needs nothing new.** With only the required configuration, the library works as it did before. It needs no key, no external store, no KMS and no Shared Signals transmitter.
+
+## Defaults
+
+| Feature | Default | How to change it |
+|---|---|---|
+| Session index sealed in memory | **On**: every record is AES-256-GCM under a random key generated for the index and held only in memory | Nothing to set |
+| Hashed keys | **On**: records are found by HMACs of the local session id, person, email and identity provider session. The replay cache keys assertions by an HMAC of the assertion id | Nothing to set |
+| Lifetimes | Unchanged: a record's `expires_at`, an assertion's `NotOnOrAfter`, checked at read | As before |
+| Size bounds | Unchanged: past the bound the oldest record goes, and a full replay cache refuses a new assertion | `MemorySessionIndex::new(max)`, `MemoryReplayCache::new(max)` |
+| Compare-and-set | **On**: concurrent takers of one record get it once, and index updates do not lose members | Nothing to set |
+| Redaction in `Debug` | **On**: the local session id (the application's session handle) prints `[redacted]`, and no key is ever printed | Nothing to set |
+| Wiping keys and plaintext buffers (`zeroize`) | **On** | Nothing to set |
+| Ending sessions on Shared Signals events | **On once the application builds a receiver**. Without a receiver nothing changes | `end_on` |
+| Key providers for a shared store (`StaticKeyProvider`, `CacheKeyProvider`) | **Off**. They are exported for an application that seals state of its own | Opt-in |
+| Process hardening (no core dumps, locked memory) | **Off** | `token_cache::hardening::disable_core_dumps()`, `lock_memory()` |
+
+## Sealed entries
+
+An entry is `{"v":1,"kid","nonce","ct"}`, AES-256-GCM from RustCrypto `aes-gcm`, with a fresh 12-byte nonce per write. The additional authenticated data is `iya-token-cache/v1`, the namespace (`saml2-sp/sessions`), the hashed slot and the `kid`, each length-prefixed. An entry that does not open is deleted and treated as absent. The index's API is unchanged. `sealed_entries()` returns the stored text, for a test that checks that nothing is held in the clear.
+
+## Shared Signals
+
+`default_ending_events()` ends the local sessions of the person an event names, and the receiver calls `on_end` for them:
+
+| Event | What ends |
+|---|---|
+| CAEP `session-revoked` | The identity provider session it names (only the person's, when it names the person too). Otherwise every session of the person |
+| CAEP `credential-change`, `token-claims-change` | Every session of the person. New in this release (#87): the session was signed in on what changed |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | Every session of the person |
+| RISC `identifier-changed` | Every session of the person. New in this release, and acted on when the stream delivers it |
+
+## State of the application's own
+
+An application that keeps its sessions in a store several processes share can use the same building blocks. `SealedCache` takes a `CacheBackend`: `MemoryBackend`, or your Redis or SQL store with an optional `compare_and_set`. It also takes a `CacheKeyProvider`: `MemoryKeyProvider`, `StaticKeyProvider` for several processes with rotation by `kid`, or your KMS. `Lifetimes` sets the idle and absolute limits (24 hours and 30 days by default, `0` for off). This crate never depends on a KMS or store SDK.
+
+## Wiping
+
+Keys are `Zeroizing<[u8; 32]>`, and every sealed plaintext is `Zeroizing` too. The hardening helpers are opt-in, and the library never calls them.

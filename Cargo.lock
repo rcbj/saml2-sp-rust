@@ -1459,6 +1459,7 @@ dependencies = [
  "ureq 3.5.2",
  "url",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

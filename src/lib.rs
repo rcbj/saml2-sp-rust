@@ -25,6 +25,7 @@ mod response;
 mod session;
 mod sigalg;
 mod sigsign;
+pub mod token_cache;
 mod xml;
 mod xmlsigalg;
 mod xmlsign;

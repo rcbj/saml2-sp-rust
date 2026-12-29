@@ -347,11 +347,14 @@ fn shared_signals() {
     assert_eq!(ended.lock().unwrap().first().map(|v| v.join(",")).as_deref(), Some("L-a1"));
     let found = seen.lock().unwrap().iter().find(|event| event.jti == j2).cloned();
     let found = found.expect("credential change");
-    assert!(!found.ended);
+    // credential-change ends the person's sessions since #87.
+    assert!(found.ended);
     assert_eq!(found.sessions.join(","), "L-b1");
+    assert_eq!(ended.lock().unwrap().get(1).map(|v| v.join(",")).as_deref(), Some("L-b1"));
+    rx.track("L-b2", &login_of("bob", "IDP-B2"), None);
     let j3 = stub.put_set(event("account_disabled"), json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:alice"}), Map::new(), None, "", "");
     rx.poll_once().unwrap();
-    assert_eq!(ended.lock().unwrap().get(1).map(|v| v.join(",")).as_deref(), Some("L-a2"));
+    assert_eq!(ended.lock().unwrap().get(2).map(|v| v.join(",")).as_deref(), Some("L-a2"));
     rx.poll_once().unwrap();
     let acked = stub.state.lock().unwrap().acked.clone();
     assert!(acked.contains(&j1) && acked.contains(&j2), "{acked:?}");
@@ -359,7 +362,7 @@ fn shared_signals() {
     extra.insert("credential_type".into(), json!("password"));
     stub.put_set(event("credential_compromise"), json!({"format": "email", "email": "BOB@example.com"}), extra, None, "", "");
     rx.poll_once().unwrap();
-    assert_eq!(ended.lock().unwrap().get(2).map(|v| v.join(",")).as_deref(), Some("L-b1"));
+    assert_eq!(ended.lock().unwrap().get(3).map(|v| v.join(",")).as_deref(), Some("L-b2"));
     rx.poll_once().unwrap();
     assert!(stub.state.lock().unwrap().acked.contains(&j3));
     let again = receiver(&stub.url, Arc::new(|_, _| Ok(())), None, None);
@@ -540,7 +543,7 @@ fn a_refused_add_is_reported_once_and_never_fatal() {
     let log = Arc::new(Warnings { lines: Mutex::new(Vec::new()) });
     let rx = subject_receiver(&stub, true, log.clone());
     rx.track("L-c1", &login_of("carol", "IDP-C1"), None);
-    stub.put_set(event("credential_change"), json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:carol"}), Map::new(), None, "", "");
+    stub.put_set(event("assurance_level_change"), json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:carol"}), Map::new(), None, "", "");
     assert!(!rx.poll_once().unwrap(), "the poll itself still succeeds");
     assert_eq!(stub.subject_calls().len(), 2);
     let lines = log.lines.lock().unwrap().clone();
@@ -587,4 +590,41 @@ fn nothing_is_sent_without_the_endpoints_or_with_the_switch_off() {
     rx.poll_once().unwrap();
     assert!(stub.subject_calls().is_empty(), "addSubjects false: {:?}", stub.subject_calls());
     assert!(ReceiverOptions::default().add_subjects, "on by default");
+}
+
+/// Every event of `default_ending_events` ends exactly the sessions of the
+/// person it names (#87), and the index holds nothing in the clear.
+#[test]
+fn each_ending_event_ends_exactly_the_persons_sessions() {
+    let stub = start_transmitter(false);
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let index = Arc::new(MemorySessionIndex::new(0));
+    let rx = receiver(&stub.url, Arc::new(move |ids, _| { ended_cb.lock().unwrap().extend(ids.iter().cloned()); Ok(()) }), None, Some(index.clone()));
+    rx.start().unwrap();
+    rx.stop();
+    for (n, kind) in crate::default_ending_events().iter().enumerate() {
+        let person = format!("personmarker{n}x");
+        rx.track(&format!("{person}-1"), &login_of(&person, &format!("IDP-{n}-1")), None);
+        rx.track(&format!("{person}-2"), &login_of(&person, &format!("IDP-{n}-2")), None);
+        rx.track(&format!("bystander-{n}"), &login_of(&format!("bystander-{n}"), &format!("IDP-B{n}")), None);
+        for raw in index.sealed_entries() {
+            assert!(!raw.contains(&person) && !raw.contains("bystander") && !raw.contains("IDP-"), "{raw}");
+        }
+        ended.lock().unwrap().clear();
+        stub.put_set(kind, json!({"format": "iss_sub", "iss": stub.url, "sub": format!("urn:uuid:{person}")}), Map::new(), None, "", "");
+        rx.poll_once().unwrap();
+        let mut gone = ended.lock().unwrap().clone();
+        gone.sort();
+        assert_eq!(gone, vec![format!("{person}-1"), format!("{person}-2")], "{kind}");
+        assert!(index.contains(&format!("bystander-{n}")), "{kind}");
+    }
+    ended.lock().unwrap().clear();
+    rx.track("kept-1", &login_of("kept", "IDP-K"), None);
+    stub.put_set(event("assurance_level_change"), json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:kept"}), Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    assert!(ended.lock().unwrap().is_empty());
+    assert!(index.contains("kept-1"));
+    let record = index.get("kept-1").unwrap();
+    assert!(!format!("{record:?}").contains("kept-1"), "the local session id is redacted");
 }
