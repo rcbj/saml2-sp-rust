@@ -54,6 +54,8 @@ ua-cryptography-xml-c14n = "0.1"
 # needs cmake and a C compiler.
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
+# Warnings about the operating system's trust store (src/http.rs).
+log = "0.4"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
 url = "2"
 # The standard XML Signature and XML Encryption library (BSD-2-Clause), on

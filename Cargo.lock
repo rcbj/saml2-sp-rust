@@ -2172,6 +2172,7 @@ dependencies = [
  "k256",
  "kryptering",
  "libc",
+ "log",
  "ml-dsa",
  "ml-kem",
  "p256",

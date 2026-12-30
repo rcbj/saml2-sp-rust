@@ -220,6 +220,12 @@ fn platform_roots() -> Arc<Vec<ureq::tls::Certificate<'static>>> {
     ROOTS
         .get_or_init(|| {
             let found = rustls_native_certs::load_native_certs();
+            for error in &found.errors {
+                log::warn!("the operating system's trusted certificates could not all be read: {error}");
+            }
+            if found.certs.is_empty() {
+                log::warn!("the operating system's trust store holds no certificate: only idpCa is trusted");
+            }
             Arc::new(found.certs.iter().map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned()).collect())
         })
         .clone()
