@@ -32,7 +32,7 @@ impl Logger for PrintLogger {
 }
 
 /// One event inside a Security Event Token.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SignalEvent {
     pub event_type: String,
     pub payload: Map<String, Value>,
@@ -42,6 +42,24 @@ pub struct SignalEvent {
     pub ended: bool,
     pub iat: Option<f64>,
     pub txn: Option<String>,
+}
+
+/// Prints the event without the local session ids it ended, or the
+/// subject's values: only their count and kinds.
+impl std::fmt::Debug for SignalEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut kinds: Vec<&str> = self.subject.keys().map(String::as_str).collect();
+        kinds.sort_unstable();
+        f.debug_struct("SignalEvent")
+            .field("event_type", &self.event_type)
+            .field("jti", &self.jti)
+            .field("subject", &format_args!("[redacted: {}]", kinds.join(", ")))
+            .field("sessions", &format_args!("[{} redacted]", self.sessions.len()))
+            .field("ended", &self.ended)
+            .field("iat", &self.iat)
+            .field("txn", &self.txn)
+            .finish_non_exhaustive()
+    }
 }
 
 type Handler = Arc<dyn Fn(&SignalEvent) -> Result<(), SamlError> + Send + Sync>;
@@ -327,8 +345,17 @@ impl SignalsReceiver {
     /// queue its Add first, and the transmitter would hear Add then Remove and
     /// stop sending events about a person who is signed in.
     fn forget(&self, local_id: &str) {
+        self.forget_with(local_id, None);
+    }
+
+    // `marker`: take the session only while it still carries it.
+    fn forget_with(&self, local_id: &str, marker: Option<&str>) {
         let mut calls = self.inner.subject_calls.lock().expect("subject calls");
-        let Some(record) = self.inner.index.take(local_id) else { return };
+        let taken = match marker {
+            Some(marker) => self.inner.index.take_if_marker(local_id, marker),
+            None => self.inner.index.take(local_id),
+        };
+        let Some(record) = taken else { return };
         if !self.inner.add_subjects {
             return;
         }
@@ -684,9 +711,9 @@ impl SignalsReceiver {
                 body.get("subject").cloned().unwrap_or(Value::Null)
             };
             let subject = subject_of(&subject_source, &issuer);
-            let sessions = self.sessions_for(&event_type, &subject);
-            let mut ends = self.inner.end_on.get(&event_type).copied().unwrap_or(false) && !sessions.is_empty();
             let iat = payload.get("iat").and_then(|v| v.as_f64());
+            let sessions = self.signed_in_by(self.sessions_for(&event_type, &subject), iat);
+            let mut ends = self.inner.end_on.get(&event_type).copied().unwrap_or(false) && !sessions.is_empty();
             let txn = payload.get("txn").and_then(|v| v.as_str()).map(str::to_string);
             let mut signal = SignalEvent {
                 event_type: event_type.clone(),
@@ -699,14 +726,20 @@ impl SignalsReceiver {
                 txn,
             };
             if ends {
+                let before: Vec<_> = sessions.iter().map(|local_id| self.inner.index.marker(local_id)).collect();
                 if let Err(error) = (self.inner.on_end)(&sessions, &signal) {
                     self.inner.log.error(&format!("ssf: onEndSessions threw for {event_type} (SET {jti} is still acknowledged): {error}"));
                     ends = false;
                     signal.ended = false;
                 }
                 if ends {
-                    for local_id in &sessions {
-                        self.forget(local_id);
+                    // A sign-in tracked again while the callback ran is a
+                    // new one, and stays followed: each is taken only while
+                    // it still carries the marker read before.
+                    for (local_id, marker) in sessions.iter().zip(&before) {
+                        if let Some(marker) = marker {
+                            self.forget_with(local_id, Some(marker));
+                        }
                     }
                 }
             }
@@ -731,11 +764,15 @@ impl SignalsReceiver {
         if event_type == event("verification") || event_type == event("stream_updated") {
             return Vec::new();
         }
+        let mut by_session = Vec::new();
         if let Some(idp_session) = subject.get("idp_session").filter(|s| !s.is_empty()) {
             let found = self.inner.index.by_idp_session(idp_session);
-            if !found.is_empty() || event_type == event("session_revoked") {
+            // Only CAEP session-revoked is about one session; every other
+            // event naming `{user, session}` is about the whole account.
+            if event_type == event("session_revoked") {
                 return found;
             }
+            by_session = found;
         }
         if let Some(person) = subject.get("person").filter(|s| !s.is_empty()) {
             return self.inner.index.by_person(person);
@@ -743,8 +780,34 @@ impl SignalsReceiver {
         if let Some(email) = subject.get("email").filter(|s| !s.is_empty()) {
             return self.inner.index.by_email(email);
         }
-        Vec::new()
+        // An account-wide event that names only a session: every session of
+        // the people who own a session there, and that session's alone when
+        // nobody does.
+        let mut owners: Vec<String> = by_session.iter().filter_map(|local_id| self.inner.index.get(local_id)).map(|record| record.person).filter(|person| !person.is_empty()).collect();
+        owners.sort();
+        owners.dedup();
+        if owners.is_empty() {
+            return by_session;
+        }
+        let mut out: Vec<String> = owners.iter().flat_map(|person| self.inner.index.by_person(person)).collect();
+        for local_id in by_session {
+            if !out.contains(&local_id) {
+                out.push(local_id);
+            }
+        }
+        out
     }
+
+    /// A SET ends only sessions signed in at or before the earlier of its
+    /// `iat` and its arrival plus a minute; a session whose sign-in time is
+    /// unknown counts as covered.
+    fn signed_in_by(&self, sessions: Vec<String>, iat: Option<f64>) -> Vec<String> {
+        let arrival = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let iat_ms = iat.filter(|at| at.is_finite() && *at > 0.0 && *at < (u64::MAX / 1000) as f64).map(|at| (at * 1000.0) as u64).unwrap_or(arrival);
+        let cutoff = iat_ms.min(arrival).saturating_add(60_000);
+        sessions.into_iter().filter(|local_id| self.inner.index.created_at_ms(local_id).map_or(true, |at| at <= cutoff)).collect()
+    }
+
 
     /// Asks the transmitter to deliver a verification event.
     pub fn verify(&self, state_value: &str) -> Result<(), SamlError> {
