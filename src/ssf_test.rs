@@ -103,12 +103,20 @@ impl Transmitter {
         let jti = new_jti();
         let mut event = Map::new();
         event.insert("event_timestamp".into(), json!(1));
-        for (k, v) in extra { event.insert(k, v); }
+        // A test sets the SET's iat with `__iat` (seconds); it is now otherwise.
+        let mut iat = json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+        for (k, v) in extra {
+            if k == "__iat" {
+                iat = v;
+            } else {
+                event.insert(k, v);
+            }
+        }
         let mut payload = Map::new();
         payload.insert("iss".into(), json!(iss));
         payload.insert("aud".into(), json!(aud));
         payload.insert("jti".into(), json!(jti));
-        payload.insert("iat".into(), json!(1));
+        payload.insert("iat".into(), iat);
         payload.insert("sub_id".into(), sub_id);
         payload.insert("events".into(), json!({ event_type: event }));
         let token = sign_jws(&Value::Object(payload), key, None);
@@ -284,6 +292,17 @@ fn receiver(url: &str, on_end: Arc<dyn Fn(&[String], &SignalEvent) -> Result<(),
     }).unwrap()
 }
 
+fn receiver_ending_on(url: &str, on_end: Arc<dyn Fn(&[String], &SignalEvent) -> Result<(), SamlError> + Send + Sync>, end_on: Vec<String>) -> SignalsReceiver {
+    SignalsReceiver::new(ReceiverOptions {
+        transmitter: url.to_string(),
+        on_end_sessions: Some(on_end),
+        poll_interval_ms: 60_000,
+        log: Some(Arc::new(Quiet)),
+        end_on: Some(end_on),
+        ..ReceiverOptions::default()
+    }).unwrap()
+}
+
 #[test]
 fn verifies_a_set_against_the_jwks() {
     let jwk = jwk_of(tx_key(), "k1");
@@ -312,6 +331,8 @@ fn reads_complex_iss_sub_and_email_subjects() {
     assert!(subject_of(&json!({"format": "iss_sub", "iss": "https://other", "sub": "urn:uuid:a"}), "https://i").is_empty());
     let email = subject_of(&json!({"format": "email", "email": "A@x.com"}), "https://i");
     assert_eq!(email.get("email").map(String::as_str), Some("A@x.com"));
+    let opaque = subject_of(&json!({"format": "opaque", "id": "urn:uuid:b"}), "https://i");
+    assert_eq!(opaque.get("person").map(String::as_str), Some("urn:uuid:b"), "a bare opaque subject is the sub");
 }
 
 #[test]
@@ -587,4 +608,172 @@ fn nothing_is_sent_without_the_endpoints_or_with_the_switch_off() {
     rx.poll_once().unwrap();
     assert!(stub.subject_calls().is_empty(), "addSubjects false: {:?}", stub.subject_calls());
     assert!(ReceiverOptions::default().add_subjects, "on by default");
+}
+
+/// Every event of `default_ending_events` ends exactly the sessions of the
+/// person it names (#87), the index holds nothing in the clear, and an event
+/// an application adds to `end_on` ends that person's sessions too.
+#[test]
+fn each_ending_event_ends_exactly_the_persons_sessions() {
+    let stub = start_transmitter(false);
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let index = Arc::new(MemorySessionIndex::new(0));
+    let rx = receiver(&stub.url, Arc::new(move |ids, _| { ended_cb.lock().unwrap().extend(ids.iter().cloned()); Ok(()) }), None, Some(index.clone()));
+    rx.start().unwrap();
+    rx.stop();
+    for (n, kind) in crate::default_ending_events().iter().enumerate() {
+        let person = format!("personmarker{n}x");
+        rx.track(&format!("{person}-1"), &login_of(&person, &format!("IDP-{n}-1")), None);
+        rx.track(&format!("{person}-2"), &login_of(&person, &format!("IDP-{n}-2")), None);
+        rx.track(&format!("bystander-{n}"), &login_of(&format!("bystander-{n}"), &format!("IDP-B{n}")), None);
+        for raw in index.sealed_entries() {
+            assert!(!raw.contains(&person) && !raw.contains("bystander") && !raw.contains("IDP-"), "{raw}");
+        }
+        ended.lock().unwrap().clear();
+        stub.put_set(kind, json!({"format": "iss_sub", "iss": stub.url, "sub": format!("urn:uuid:{person}")}), Map::new(), None, "", "");
+        rx.poll_once().unwrap();
+        let mut gone = ended.lock().unwrap().clone();
+        gone.sort();
+        assert_eq!(gone, vec![format!("{person}-1"), format!("{person}-2")], "{kind}");
+        assert!(index.contains(&format!("bystander-{n}")), "{kind}");
+    }
+    ended.lock().unwrap().clear();
+    rx.track("kept-1", &login_of("kept", "IDP-K"), None);
+    stub.put_set(event("assurance_level_change"), json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:kept"}), Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    assert!(ended.lock().unwrap().is_empty());
+    assert!(index.contains("kept-1"));
+    assert!(!crate::default_ending_events().contains(&event("credential_change").to_string()), "the default list is unchanged");
+    let opted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let opted_cb = opted.clone();
+    let mut end_on = crate::default_ending_events();
+    end_on.extend(["credential_change", "token_claims_change", "identifier_changed"].map(|name| event(name).to_string()));
+    let rx2 = receiver_ending_on(&stub.url, Arc::new(move |ids, _| { opted_cb.lock().unwrap().extend(ids.iter().cloned()); Ok(()) }), end_on);
+    rx2.start().unwrap();
+    rx2.stop();
+    rx2.track("opted-1", &login_of("opted", "IDP-O"), None);
+    stub.put_set(event("credential_change"), json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:opted"}), Map::new(), None, "", "");
+    rx2.poll_once().unwrap();
+    assert_eq!(opted.lock().unwrap().clone(), vec!["opted-1".to_string()]);
+    let record = index.get("kept-1").unwrap();
+    assert!(!format!("{record:?}").contains("kept-1"), "the local session id is redacted");
+}
+
+/// An account-wide event that names `{user, session}` ends every session of
+/// the person; only CAEP session-revoked is narrowed to the session.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[test]
+fn an_account_wide_event_naming_only_a_session_ends_every_session_of_its_owners() {
+    let stub = start_transmitter(false);
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let rx = receiver(&stub.url, Arc::new(move |ids, _| { ended_cb.lock().unwrap().extend(ids.iter().cloned()); Ok(()) }), None, None);
+    rx.start().unwrap();
+    rx.stop();
+    rx.track("W-1", &login_of("wendy", "IDP-W1"), None);
+    rx.track("W-2", &login_of("wendy", "IDP-W2"), None);
+    rx.track("X-1", &login_of("xavier", "IDP-X1"), None);
+    stub.put_set(event("account_disabled"), json!({"format": "complex", "session": {"format": "opaque", "id": "IDP-W1"}}), Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    let mut gone = ended.lock().unwrap().clone();
+    gone.sort();
+    assert_eq!(gone, vec!["W-1".to_string(), "W-2".to_string()], "every session of the person who owns it");
+    ended.lock().unwrap().clear();
+    rx.track("X-2", &login_of("xavier", "IDP-X2"), None);
+    stub.put_set(event("session_revoked"), json!({"format": "complex", "session": {"format": "opaque", "id": "IDP-X1"}}), Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["X-1".to_string()], "session-revoked narrows to the session");
+}
+
+#[test]
+fn a_late_set_ends_only_sessions_signed_in_by_its_iat_plus_a_minute() {
+    let stub = start_transmitter(false);
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let rx = receiver(&stub.url, Arc::new(move |ids, _| { ended_cb.lock().unwrap().extend(ids.iter().cloned()); Ok(()) }), None, None);
+    rx.start().unwrap();
+    rx.stop();
+    rx.track("Y-1", &login_of("yara", "IDP-Y1"), None);
+    let subject = json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:yara"});
+    let at = |secs: u64| { let mut extra = Map::new(); extra.insert("__iat".into(), json!(secs)); extra };
+    stub.put_set(event("account_disabled"), subject.clone(), at(now_secs() - 120), None, "", "");
+    rx.poll_once().unwrap();
+    assert!(ended.lock().unwrap().is_empty(), "signed in 120 s after the iat: kept");
+    rx.track("Y-1", &login_of("yara", "IDP-Y1"), None);
+    stub.put_set(event("account_disabled"), subject, at(now_secs() - 30), None, "", "");
+    rx.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["Y-1".to_string()], "30 s after the iat: ended, and a re-track keeps the sign-in time");
+    ended.lock().unwrap().clear();
+    rx.track("Y-2", &login_of("yara", "IDP-Y2"), None);
+    let mut bogus = Map::new();
+    bogus.insert("__iat".into(), json!(1e300));
+    stub.put_set(event("account_disabled"), json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:yara"}), bogus, None, "", "");
+    rx.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["Y-2".to_string()], "an iat that is not a valid time is the arrival");
+}
+
+#[test]
+fn a_sign_in_tracked_again_while_the_callback_runs_stays_followed() {
+    let stub = start_transmitter(false);
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let slot: Arc<Mutex<Option<SignalsReceiver>>> = Arc::new(Mutex::new(None));
+    let (ended_cb, slot_cb) = (ended.clone(), slot.clone());
+    let rx = receiver(&stub.url, Arc::new(move |ids, _| {
+        let first = ended_cb.lock().unwrap().is_empty();
+        ended_cb.lock().unwrap().extend(ids.iter().cloned());
+        if first {
+            if let Some(rx) = slot_cb.lock().unwrap().as_ref() {
+                rx.track("Z-1", &login_of("zed", "IDP-Z1"), None);
+            }
+        }
+        Ok(())
+    }), None, None);
+    rx.start().unwrap();
+    rx.stop();
+    *slot.lock().unwrap() = Some(rx.clone());
+    rx.track("Z-1", &login_of("zed", "IDP-Z1"), None);
+    rx.track("Z-2", &login_of("zed", "IDP-Z2"), None);
+    let subject = json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:zed"});
+    stub.put_set(event("account_disabled"), subject.clone(), Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    ended.lock().unwrap().clear();
+    stub.put_set(event("account_disabled"), subject, Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["Z-1".to_string()], "the re-tracked sign-in is still followed; the other was forgotten");
+    slot.lock().unwrap().take();
+}
+
+#[test]
+fn a_signal_event_never_prints_the_sessions_it_ended() {
+    let event = SignalEvent { event_type: "e".into(), payload: Map::new(), subject: HashMap::from([("person".to_string(), "secret-sub".to_string())]), jti: "j1".into(), sessions: vec!["local-session-1".into()], ended: true, iat: None, txn: None };
+    let printed = format!("{event:?}");
+    assert!(!printed.contains("local-session-1") && !printed.contains("secret-sub"), "{printed}");
+    assert!(printed.contains("1 redacted") && printed.contains("person"), "{printed}");
+}
+
+#[test]
+fn an_account_wide_event_naming_a_session_ends_every_session_of_the_person() {
+    let stub = start_transmitter(false);
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let rx = receiver(&stub.url, Arc::new(move |ids, _| { ended_cb.lock().unwrap().extend(ids.iter().cloned()); Ok(()) }), None, None);
+    rx.start().unwrap();
+    rx.stop();
+    rx.track("H-1", &login_of("hank", "IDP-H1"), None);
+    rx.track("H-2", &login_of("hank", "IDP-H2"), None);
+    let subject = json!({"format": "complex", "user": {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:hank"}, "session": {"format": "opaque", "id": "IDP-H1"}});
+    stub.put_set(event("session_revoked"), subject.clone(), Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["H-1".to_string()], "session-revoked: the one session");
+    rx.track("H-1", &login_of("hank", "IDP-H1"), None);
+    ended.lock().unwrap().clear();
+    stub.put_set(event("account_disabled"), subject, Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    let mut gone = ended.lock().unwrap().clone();
+    gone.sort();
+    assert_eq!(gone, vec!["H-1".to_string(), "H-2".to_string()], "account-disabled: every session");
 }

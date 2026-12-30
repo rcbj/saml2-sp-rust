@@ -35,22 +35,22 @@ fn ca_params(name: &str) -> CertificateParams {
 }
 
 fn chain() -> Chain {
-    let root_key = KeyPair::generate().expect("key");
+    let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
     let root_params = ca_params("test Root CA");
     let root = root_params.self_signed(&root_key).expect("root");
     let root_issuer = Issuer::from_params(&root_params, &root_key);
 
-    let intermediate_key = KeyPair::generate().expect("key");
+    let intermediate_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
     let intermediate_params = ca_params("test Intermediate CA");
     let intermediate = intermediate_params.signed_by(&intermediate_key, &root_issuer).expect("intermediate");
     let intermediate_issuer = Issuer::from_params(&intermediate_params, &intermediate_key);
 
-    let issuing_key = KeyPair::generate().expect("key");
+    let issuing_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
     let issuing_params = ca_params("test TLS Issuing CA");
     let issuing = issuing_params.signed_by(&issuing_key, &intermediate_issuer).expect("issuing");
     let issuing_issuer = Issuer::from_params(&issuing_params, &issuing_key);
 
-    let leaf_key = KeyPair::generate().expect("key");
+    let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
     let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()]).expect("params");
     leaf_params.distinguished_name = rcgen::DistinguishedName::new();
     leaf_params.distinguished_name.push(DnType::CommonName, "127.0.0.1");
@@ -63,21 +63,43 @@ fn chain() -> Chain {
     }
 }
 
+/// The server side of the chain's leaf; with `client_ca`, a client
+/// certificate chaining to it is required.
+fn server_config(chain: &Chain, client_ca: Option<&str>) -> rustls::ServerConfig {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain.pem.as_bytes()).map(|der| der.expect("certificate")).collect();
+    let key = PrivateKeyDer::from_pem_slice(chain.leaf_key.as_bytes()).expect("key");
+    let builder = rustls::ServerConfig::builder_with_provider(crate::tlsprovider::provider()).with_safe_default_protocol_versions().expect("versions");
+    let builder = match client_ca {
+        Some(ca) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for der in CertificateDer::pem_slice_iter(ca.as_bytes()) {
+                roots.add(der.expect("certificate")).expect("root");
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crate::tlsprovider::provider()).build().expect("verifier");
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    builder.with_single_cert(certs, key).expect("server config")
+}
+
 /// HTTPS on 127.0.0.1 presenting the whole chain. `published` decides whether
 /// GET /tls/server-certificate answers the chain or 404.
 fn serve_tls(chain: &Chain, published: bool) -> String {
-    let identity = native_tls::Identity::from_pkcs8(chain.pem.as_bytes(), chain.leaf_key.as_bytes()).expect("identity");
-    let acceptor = Arc::new(native_tls::TlsAcceptor::new(identity).expect("acceptor"));
+    let config = Arc::new(server_config(chain, None));
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let chain_pem = chain.pem.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { break };
-            let acceptor = acceptor.clone();
+            let config = config.clone();
             let chain_pem = chain_pem.clone();
             thread::spawn(move || {
-                let Ok(mut tls) = acceptor.accept(stream) else { return };
+                let Ok(conn) = rustls::ServerConnection::new(config) else { return };
+                let mut tls = rustls::StreamOwned::new(conn, stream);
                 let mut request = Vec::new();
                 let mut buffer = [0u8; 2048];
                 while !request.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -96,8 +118,8 @@ fn serve_tls(chain: &Chain, published: bool) -> String {
                     ("404 Not Found", String::new())
                 };
                 let _ = write!(tls, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                tls.conn.send_close_notify();
                 let _ = tls.flush();
-                let _ = tls.shutdown();
             });
         }
     });
@@ -190,4 +212,82 @@ fn library_refuses_a_ca_file_with_no_certificate() {
     assert!(crate::http::trust_anchors("not a certificate").is_err());
     let unterminated = "-----BEGIN CERTIFICATE-----\nAAAA\n";
     assert!(crate::http::trust_anchors(unterminated).is_err());
+}
+
+/// A client CA and a client certificate it issued: (CA PEM, leaf PEM, leaf key PEM).
+fn client_identity_pems(name: &str) -> (String, String, String) {
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+    let ca_params = ca_params(&format!("{name} client CA"));
+    let ca = ca_params.self_signed(&ca_key).expect("ca");
+    let issuer = Issuer::from_params(&ca_params, &ca_key);
+    let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+    let mut leaf_params = CertificateParams::new(Vec::<String>::new()).expect("params");
+    leaf_params.distinguished_name = rcgen::DistinguishedName::new();
+    leaf_params.distinguished_name.push(DnType::CommonName, name);
+    leaf_params.is_ca = IsCa::NoCa;
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer).expect("leaf");
+    (ca.pem(), leaf.pem(), leaf_key.serialize_pem())
+}
+
+/// HTTPS on 127.0.0.1 that requires a client certificate from `client_ca`
+/// and answers 200 to anything once the handshake is done.
+fn serve_mutual_tls(chain: &Chain, client_ca: &str) -> String {
+    let config = Arc::new(server_config(chain, Some(client_ca)));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let config = config.clone();
+            thread::spawn(move || {
+                let Ok(conn) = rustls::ServerConnection::new(config) else { return };
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 2048];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut buffer) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                let _ = write!(tls, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            });
+        }
+    });
+    format!("https://127.0.0.1:{port}")
+}
+
+#[test]
+fn library_presents_its_client_certificate_and_trusts_the_configured_ca() {
+    let chain = chain();
+    let (client_ca, cert, key) = client_identity_pems("saml2-sp test client");
+    let origin = serve_mutual_tls(&chain, &client_ca);
+    let url = format!("{origin}/ssf/stream");
+    let with = crate::TlsOptions { ca: chain.pem.clone(), cert: cert.clone(), key: key.clone() };
+    let answer = crate::http::send(&url, "GET", &[], "", Some(&with), "test").expect("the client certificate is presented");
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.body, "ok");
+    // No client certificate: the server refuses the handshake.
+    let without = crate::TlsOptions { ca: chain.pem.clone(), cert: String::new(), key: String::new() };
+    assert!(crate::http::send(&url, "GET", &[], "", Some(&without), "test").is_err());
+    // A certificate from a CA the server does not trust: refused too.
+    let (_, other_cert, other_key) = client_identity_pems("another client");
+    let other = crate::TlsOptions { ca: chain.pem.clone(), cert: other_cert, key: other_key };
+    assert!(crate::http::send(&url, "GET", &[], "", Some(&other), "test").is_err());
+    // The server's chain is not trusted without idpCa (the platform store does not hold the test Root).
+    let no_ca = crate::TlsOptions { ca: String::new(), cert, key };
+    assert!(crate::http::send(&url, "GET", &[], "", Some(&no_ca), "test").is_err());
+}
+
+#[test]
+fn a_client_identity_rustls_cannot_present_is_refused_at_configuration() {
+    let (_, cert, key) = client_identity_pems("check");
+    assert!(crate::http::client_identity_problem(&cert, &key).is_none());
+    let (_, _, other_key) = client_identity_pems("other");
+    assert!(crate::http::client_identity_problem(&cert, &other_key).is_some(), "a key that is not the certificate's");
+    assert!(crate::http::client_identity_problem("not a certificate", &key).is_some());
+    assert!(crate::http::client_identity_problem(&cert, "not a key").is_some());
 }

@@ -1458,7 +1458,7 @@ mod tests {
     #[test]
     fn the_tab_draws_every_pane_and_escapes() {
         let key = std::env::temp_dir().join(format!("saml-demo-pep-{}.pem", std::process::id()));
-        std::fs::write(&key, rcgen::KeyPair::generate().unwrap().serialize_pem()).unwrap();
+        std::fs::write(&key, rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap().serialize_pem()).unwrap();
         let sp = sp_with(Some(json!({"name": "pep-demo", "application": "orders<&\"app\">", "mode": "central", "assertionKey": key.to_string_lossy(), "timeoutMs": 300})));
         let _ = std::fs::remove_file(&key);
         let login = SamlLogin {
@@ -1855,7 +1855,7 @@ mod tests {
         fn demo(policies_up: bool) -> (App, Stub) {
             let stub = stub(policies_up);
             let key = std::env::temp_dir().join(format!("saml-demo-pages-{}-{}.pem", std::process::id(), b64url(&random(9))));
-            std::fs::write(&key, rcgen::KeyPair::generate().unwrap().serialize_pem()).unwrap();
+            std::fs::write(&key, rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap().serialize_pem()).unwrap();
             let sp = sp_with(Some(json!({"name": "pep-saml-demo", "mode": "local", "assertionKey": key.to_string_lossy(), "pdpUrl": stub.url,
                 "heartbeatIntervalMs": 60000, "pollIntervalMs": 60000, "decisionRecords": false})));
             let _ = std::fs::remove_file(&key);
@@ -2135,7 +2135,7 @@ mod tests {
             let pdp = flow_pdp();
             let transmitter = flow_transmitter();
             let key = std::env::temp_dir().join(format!("saml-demo-flow-{}-{}.pem", std::process::id(), b64url(&random(9))));
-            std::fs::write(&key, rcgen::KeyPair::generate().unwrap().serialize_pem()).unwrap();
+            std::fs::write(&key, rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap().serialize_pem()).unwrap();
             let sp = flow_provider(json!({"name": "pep-saml-demo", "mode": "local", "assertionKey": key.to_string_lossy(), "pdpUrl": pdp,
                 "heartbeatIntervalMs": 60000, "pollIntervalMs": 60000, "decisionRecords": false}));
             let _ = std::fs::remove_file(&key);

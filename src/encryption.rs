@@ -18,23 +18,16 @@
 //! Every failure once the algorithms are known is the one error
 //! [`DECRYPT_FAILED`], so the answer says nothing about which step failed.
 
-use aes::Aes192;
-use aes_gcm::aead::consts::U12;
-use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm, KeyInit};
-use cipher::{BlockModeDecrypt, KeyIvInit};
-use rsa::oaep::Oaep;
 use rsa::PrivateKey as RsaPrivateKey;
-use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use sha2::{Sha256, Sha384, Sha512};
 
+use crate::cryptotable::{self, Kind};
 use crate::error::{err, SamlError};
 use crate::keys::b64_decode;
 use crate::sigalg::Curve;
 use crate::sigsign::{der_next, oid_text, pem_blocks, EcKey, SigningKey};
 use crate::xml::{one, Elem, NS_DSIG, NS_XENC, NS_XENC11};
-
-type Aes192Gcm = AesGcm<Aes192, U12>;
+use crate::xmlprovider;
 
 /// The one message for every decryption failure after the algorithms are read.
 pub const DECRYPT_FAILED: &str = "the encrypted content could not be decrypted with this service provider's key";
@@ -274,51 +267,11 @@ fn mlkem_decaps(level: u16, seed: &[u8; 64], ct: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-fn ecdh(key: &EcKey, curve_uri: &str, point: &[u8]) -> Option<Vec<u8>> {
-    let want = match key.curve() {
-        Curve::P256 => "urn:oid:1.2.840.10045.3.1.7",
-        Curve::P384 => "urn:oid:1.3.132.0.34",
-        Curve::P521 => "urn:oid:1.3.132.0.35",
-        _ => return None,
-    };
-    if curve_uri != want {
-        return None;
-    }
-    let d = key.scalar();
-    macro_rules! run {
-        ($m:ident) => {{
-            let secret = $m::SecretKey::from_slice(&d).ok()?;
-            let public = $m::PublicKey::from_sec1_bytes(point).ok()?;
-            $m::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine()).raw_secret_bytes().to_vec()
-        }};
-    }
-    Some(match key.curve() {
-        Curve::P256 => run!(p256),
-        Curve::P384 => run!(p384),
-        _ => run!(p521),
-    })
-}
-
-/// NIST SP 800-56A Concat KDF with SHA-256 (XML Encryption 1.1 section 5.4.1):
-/// OtherInfo is AlgorithmID || PartyUInfo || PartyVInfo, each the bit string
-/// after its leading padding-count octet.
-fn concat_kdf(z: &[u8], other: &[u8], out_len: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut counter = 1u32;
-    while out.len() < out_len {
-        let mut h = Sha256::new();
-        h.update(counter.to_be_bytes());
-        h.update(z);
-        h.update(other);
-        out.extend_from_slice(&h.finalize());
-        counter += 1;
-    }
-    out.truncate(out_len);
-    out
-}
-
+/// A ConcatKDFParams bit string: ASCII hex digits only, a whole number of
+/// octets, the first the padding count (which must be 0).
 fn hex_bits(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    // A bit string is ASCII hex digits only, a whole number of octets.
+    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let bytes: Option<Vec<u8>> = (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect();
@@ -328,28 +281,6 @@ fn hex_bits(text: &str) -> Option<Vec<u8>> {
         return None;
     }
     Some(bytes[1..].to_vec())
-}
-
-fn aes_kw_unwrap(kek: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
-    if wrapped.len() < 24 || wrapped.len() % 8 != 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; wrapped.len() - 8];
-    Some(match kek.len() {
-        16 => aes_kw::KwAes128::new_from_slice(kek).ok()?.unwrap_key(wrapped, &mut buf).ok()?.to_vec(),
-        24 => aes_kw::KwAes192::new_from_slice(kek).ok()?.unwrap_key(wrapped, &mut buf).ok()?.to_vec(),
-        32 => aes_kw::KwAes256::new_from_slice(kek).ok()?.unwrap_key(wrapped, &mut buf).ok()?.to_vec(),
-        _ => return None,
-    })
-}
-
-fn kw_len(uri: &str) -> Option<usize> {
-    Some(match uri {
-        "http://www.w3.org/2001/04/xmlenc#kw-aes128" => 16,
-        "http://www.w3.org/2001/04/xmlenc#kw-aes192" => 24,
-        "http://www.w3.org/2001/04/xmlenc#kw-aes256" => 32,
-        _ => return None,
-    })
 }
 
 fn refused(message: impl Into<String>) -> SamlError {
@@ -373,9 +304,45 @@ fn cipher_value(el: &Elem) -> Option<Vec<u8>> {
 /// How the content key is obtained, read from the EncryptedKey before any
 /// key is used. A refusal here names the algorithm (public information).
 enum Transport {
-    Oaep { digest: H, mgf: H, blob: Vec<u8> },
-    Ecdh { curve: String, point: Vec<u8>, other: Vec<u8>, kw: usize, wrapped: Vec<u8> },
+    /// RSA-OAEP: bergshamra unwraps the content key (cryptotable.rs).
+    Oaep { method: &'static str, digest: Option<String>, mgf: Option<String>, blob: Vec<u8> },
+    /// ECDH-ES with ConcatKDF and AES key wrap: bergshamra.
+    Ecdh { curve: String, point: Vec<u8>, other: [Vec<u8>; 3], kw: String, wrapped: Vec<u8> },
+    /// ML-KEM with HKDF: this crate's own code derives the content key.
     MlKem { level: u16, prf: H, info: Vec<u8>, len: usize, ct: Vec<u8> },
+}
+
+impl Transport {
+    /// The key transport row of the algorithm table.
+    fn uri<'a>(&self, method: &'a str) -> &'a str {
+        match self {
+            Transport::Ecdh { .. } => ECDH_ES,
+            _ => method,
+        }
+    }
+}
+
+/// The RSA-OAEP parameters of an EncryptedKey's EncryptionMethod. Only one
+/// allow-listed ds:DigestMethod and, for xmlenc11#rsa-oaep only, one
+/// allow-listed xenc11:MGF may be there; any other child (an OAEPparams, an
+/// MGF under rsa-oaep-mgf1p, a second DigestMethod) is refused, so the
+/// provider is never handed a parameter the policy has not read.
+fn oaep_params(method: Option<&Elem>, alg: &str) -> Result<(Option<String>, Option<String>), SamlError> {
+    let (mut digest, mut mgf) = (None, None);
+    for c in method.map(|m| m.children.as_slice()).unwrap_or(&[]) {
+        if c.ns == NS_DSIG && c.name == "DigestMethod" && digest.is_none() {
+            let uri = c.attr_or("Algorithm");
+            oaep_digest(uri).ok_or_else(|| refused(format!("the OAEP digest {uri} is not supported")))?;
+            digest = Some(uri.to_string());
+        } else if alg == OAEP11 && c.ns == NS_XENC11 && c.name == "MGF" && mgf.is_none() {
+            let uri = c.attr_or("Algorithm");
+            oaep_mgf(uri).ok_or_else(|| refused(format!("the OAEP mask generation function {uri} is not supported")))?;
+            mgf = Some(uri.to_string());
+        } else {
+            return Err(refused(format!("the key transport {alg} carries a <{}> that is not accepted; only one DigestMethod and, for xmlenc11#rsa-oaep, one MGF are", c.name)));
+        }
+    }
+    Ok((digest, mgf))
 }
 
 fn transport_of(encrypted_key: &Elem, key_len: usize) -> Result<Transport, SamlError> {
@@ -385,27 +352,11 @@ fn transport_of(encrypted_key: &Elem, key_len: usize) -> Result<Transport, SamlE
     let blob = cipher_value(encrypted_key);
     match alg {
         OAEP_MGF1P | OAEP11 => {
-            let mut digest = H::Sha1;
-            let mut mgf = H::Sha1;
-            if let Some(method) = method {
-                if let Some(dm) = one(method, NS_DSIG, "DigestMethod")? {
-                    let uri = dm.attr_or("Algorithm");
-                    digest = oaep_digest(uri).ok_or_else(|| refused(format!("the OAEP digest {uri} is not supported")))?;
-                }
-                // rsa-oaep-mgf1p fixes MGF1 with SHA-1; xmlenc11#rsa-oaep names it (default SHA-1).
-                if alg == OAEP11 {
-                    if let Some(m) = one(method, NS_XENC11, "MGF")? {
-                        let uri = m.attr_or("Algorithm");
-                        if !uri.is_empty() {
-                            mgf = oaep_mgf(uri).ok_or_else(|| refused(format!("the OAEP mask generation function {uri} is not supported")))?;
-                        }
-                    }
-                }
-            }
-            Ok(Transport::Oaep { digest, mgf, blob: blob.unwrap_or_default() })
+            let (digest, mgf) = oaep_params(method, alg)?;
+            let method = if alg == OAEP11 { OAEP11 } else { OAEP_MGF1P };
+            Ok(Transport::Oaep { method, digest, mgf, blob: blob.unwrap_or_default() })
         }
         "http://www.w3.org/2001/04/xmlenc#kw-aes128" | "http://www.w3.org/2001/04/xmlenc#kw-aes192" | "http://www.w3.org/2001/04/xmlenc#kw-aes256" => {
-            let kw = kw_len(alg).unwrap_or(32);
             let agreement = one(encrypted_key, NS_DSIG, "KeyInfo")?
                 .and_then(|ki| child(ki, NS_XENC, "AgreementMethod"))
                 .ok_or_else(|| refused(format!("the content key is wrapped with {alg} without a key agreement; only ECDH-ES is accepted with AES key wrap")))?;
@@ -421,9 +372,9 @@ fn transport_of(encrypted_key: &Elem, key_len: usize) -> Result<Transport, SamlE
             if digest != "http://www.w3.org/2001/04/xmlenc#sha256" {
                 return Err(refused(format!("the ConcatKDF digest {} is not supported; only SHA-256 is", if digest.is_empty() { "(none)" } else { digest })));
             }
-            let mut other = Vec::new();
-            for name in ["AlgorithmID", "PartyUInfo", "PartyVInfo"] {
-                other.extend(hex_bits(params.attr_or(name)).ok_or_else(|| refused(format!("ConcatKDFParams {name} is not a whole-octet hex bit string")))?);
+            let mut other: [Vec<u8>; 3] = Default::default();
+            for (at, name) in ["AlgorithmID", "PartyUInfo", "PartyVInfo"].iter().enumerate() {
+                other[at] = hex_bits(params.attr_or(name)).ok_or_else(|| refused(format!("ConcatKDFParams {name} is not a whole-octet hex bit string")))?;
             }
             let ec = child(agreement, NS_XENC, "OriginatorKeyInfo")
                 .and_then(|o| child(o, NS_DSIG, "KeyValue"))
@@ -431,7 +382,7 @@ fn transport_of(encrypted_key: &Elem, key_len: usize) -> Result<Transport, SamlE
                 .ok_or_else(|| refused("ECDH-ES without the originator's ECKeyValue is not supported"))?;
             let curve = child(ec, NS_DSIG11, "NamedCurve").map(|c| c.attr_or("URI").to_string()).unwrap_or_default();
             let point = child(ec, NS_DSIG11, "PublicKey").and_then(|p| b64_decode(&p.text).ok()).unwrap_or_default();
-            Ok(Transport::Ecdh { curve, point, other, kw, wrapped: blob.unwrap_or_default() })
+            Ok(Transport::Ecdh { curve, point, other, kw: alg.to_string(), wrapped: blob.unwrap_or_default() })
         }
         ML_KEM_512 | ML_KEM_768 | ML_KEM_1024 => {
             let level = match alg {
@@ -461,27 +412,6 @@ fn transport_of(encrypted_key: &Elem, key_len: usize) -> Result<Transport, SamlE
     }
 }
 
-fn oaep_decrypt(key: &RsaPrivateKey, digest: H, mgf: H, blob: &[u8]) -> Option<Vec<u8>> {
-    let mut rng = rand::rng();
-    macro_rules! with_mgf {
-        ($d:ty) => {
-            match mgf {
-                H::Sha1 => key.decrypt_blinded(&mut rng, Oaep::<$d, Sha1>::new_with_mgf_hash(), blob),
-                H::Sha256 => key.decrypt_blinded(&mut rng, Oaep::<$d, Sha256>::new_with_mgf_hash(), blob),
-                H::Sha384 => key.decrypt_blinded(&mut rng, Oaep::<$d, Sha384>::new_with_mgf_hash(), blob),
-                H::Sha512 => key.decrypt_blinded(&mut rng, Oaep::<$d, Sha512>::new_with_mgf_hash(), blob),
-            }
-        };
-    }
-    let out = match digest {
-        H::Sha1 => with_mgf!(Sha1),
-        H::Sha256 => with_mgf!(Sha256),
-        H::Sha384 => with_mgf!(Sha384),
-        H::Sha512 => with_mgf!(Sha512),
-    };
-    out.ok()
-}
-
 fn hkdf(prf: H, ikm: &[u8], info: &[u8], len: usize) -> Option<Vec<u8>> {
     let mut out = vec![0u8; len];
     match prf {
@@ -493,13 +423,13 @@ fn hkdf(prf: H, ikm: &[u8], info: &[u8], len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The content key: unwrapped by bergshamra for a `Standard` key transport
+/// row (RSA-OAEP, ECDH-ES), derived by this crate's own code for an `Iya`
+/// one (ML-KEM decapsulation and HKDF). Its length is checked by the caller.
 fn content_key(transport: &Transport, key: &DecryptionKey) -> Option<Vec<u8>> {
     match (transport, key) {
-        (Transport::Oaep { digest, mgf, blob }, DecryptionKey::Rsa(rsa)) => oaep_decrypt(rsa, *digest, *mgf, blob),
-        (Transport::Ecdh { curve, point, other, kw, wrapped }, DecryptionKey::Ec(ec)) => {
-            let z = ecdh(ec, curve, point)?;
-            aes_kw_unwrap(&concat_kdf(&z, other, *kw), wrapped)
-        }
+        (Transport::Oaep { method, digest, mgf, blob }, DecryptionKey::Rsa(_)) => xmlprovider::unwrap_oaep(key, method, digest.as_deref(), mgf.as_deref(), blob),
+        (Transport::Ecdh { curve, point, other, kw, wrapped }, DecryptionKey::Ec(_)) => xmlprovider::unwrap_ecdh(key, curve, point, other, kw, wrapped),
         (Transport::MlKem { level, prf, info, len, ct }, DecryptionKey::MlKem { level: own, seed }) if level == own => {
             let ss = mlkem_decaps(*level, seed, ct)?;
             hkdf(*prf, &ss, info, *len)
@@ -508,42 +438,10 @@ fn content_key(transport: &Transport, key: &DecryptionKey) -> Option<Vec<u8>> {
     }
 }
 
-fn open_content(spec: &CipherSpec, key: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
-    if key.len() != spec.key_len {
-        return None;
-    }
-    if spec.gcm {
-        if blob.len() < 12 + 16 {
-            return None;
-        }
-        let nonce = aes_gcm::Nonce::<U12>::try_from(&blob[..12]).ok()?;
-        let payload = Payload { msg: &blob[12..], aad: b"" };
-        return match spec.key_len {
-            16 => Aes128Gcm::new_from_slice(key).ok()?.decrypt(&nonce, payload).ok(),
-            24 => Aes192Gcm::new_from_slice(key).ok()?.decrypt(&nonce, payload).ok(),
-            _ => Aes256Gcm::new_from_slice(key).ok()?.decrypt(&nonce, payload).ok(),
-        };
-    }
-    if blob.len() < 32 || blob.len() % 16 != 0 {
-        return None;
-    }
-    let mut plain = blob[16..].to_vec();
-    let iv = &blob[..16];
-    let opened = match spec.key_len {
-        16 => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv).ok()?.decrypt_padded::<cipher::block_padding::NoPadding>(&mut plain).ok()?.len(),
-        24 => cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv).ok()?.decrypt_padded::<cipher::block_padding::NoPadding>(&mut plain).ok()?.len(),
-        _ => cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv).ok()?.decrypt_padded::<cipher::block_padding::NoPadding>(&mut plain).ok()?.len(),
-    };
-    plain.truncate(opened);
-    // XML Encryption 1.0 section 5.2: only the last octet, the padding
-    // length (1 to the block size), is defined; the other padding octets
-    // are arbitrary and are not checked.
-    let pad = *plain.last()? as usize;
-    if pad == 0 || pad > 16 || pad > plain.len() {
-        return None;
-    }
-    plain.truncate(plain.len() - pad);
-    Some(plain)
+/// The decrypted element, parsed. Anything that does not parse (a DOCTYPE
+/// included) is the one decryption error.
+pub(crate) fn parse_decrypted(xml: &str, what: &str) -> Result<Elem, SamlError> {
+    crate::canon::parse_tree(xml, what).map_err(|_| failed())
 }
 
 /// Decrypt an EncryptedAssertion / EncryptedID / EncryptedAttribute.
@@ -561,12 +459,27 @@ pub(crate) fn decrypt_element(encrypted: &Elem, keys: &[DecryptionKey], allow_cb
     if keys.is_empty() {
         return Err(refused("the content is encrypted and this service provider has no decryption key"));
     }
-    let blob = cipher_value(data).ok_or_else(failed)?;
+    cipher_value(data).ok_or_else(failed)?;
+    // The content key comes from the algorithm table's provider for the key
+    // transport (cryptotable.rs); it must be exactly the content cipher's key
+    // length, and bergshamra then decrypts the content with it alone.
+    let transport_method = one(encrypted_key, NS_XENC, "EncryptionMethod")?.map(|m| m.attr_or("Algorithm")).unwrap_or("");
+    cryptotable::provider(Kind::XmlKeyTransport, transport.uri(transport_method)).ok_or_else(failed)?;
+    let xml = xmlprovider::encrypted_data_xml(data);
     for key in keys {
-        if let Some(content) = content_key(&transport, key) {
-            if let Some(plain) = open_content(&spec, &content, &blob) {
-                return String::from_utf8(plain).map_err(|_| failed());
+        let Some(content) = content_key(&transport, key) else { continue };
+        if content.len() != spec.key_len {
+            continue;
+        }
+        if let Some(plain) = xmlprovider::decrypt_with_content_key(&xml, &content) {
+            let plain = String::from_utf8(plain).map_err(|_| failed())?;
+            // The decrypted element is put back as it is; a document of its
+            // own (an XML declaration, or a byte order mark) is not an element.
+            let start = plain.trim_start();
+            if start.starts_with('\u{FEFF}') || start.starts_with("<?xml") {
+                return Err(failed());
             }
+            return Ok(plain);
         }
     }
     Err(failed())

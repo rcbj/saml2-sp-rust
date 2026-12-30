@@ -155,7 +155,7 @@ fn configure_script_ssf_client_certificate() {
     std::fs::write(dir.join("generated/sp.crt"), &sp.certificate_pem).unwrap();
     std::fs::write(dir.join("generated/sp.key"), &sp.private_key_pem).unwrap();
     let sp_sha: String = Sha256::digest(&sp.certificate_der).iter().map(|b| format!("{b:02x}")).collect();
-    let ec = rcgen::KeyPair::generate().unwrap();
+    let ec = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let issued = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap().self_signed(&ec).unwrap().pem();
     std::fs::write(dir.join("issued.pem"), &issued).unwrap();
     std::fs::write(dir.join("saml.json"), r#"{"entityId": "http://localhost:3000/saml/metadata", "acsUrl": "http://localhost:3000/saml/acs",

@@ -248,3 +248,69 @@ fn composite_message_representatives_match_the_signer() {
         assert_eq!(built, vector["composite"]["message_representative_hex"].as_str().unwrap(), "{file}");
     }
 }
+
+/// The same token with the last character of one base64url segment replaced
+/// by the character that differs only in the bits after the last whole octet.
+fn non_canonical(token: &str, segment: usize) -> Option<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut parts: Vec<String> = token.split('.').map(str::to_string).collect();
+    let part = &mut parts[segment];
+    if part.len() % 4 == 0 {
+        return None;
+    }
+    let last = part.pop()?;
+    let value = ALPHABET.iter().position(|c| *c as char == last)?;
+    part.push(ALPHABET[value ^ 1] as char);
+    Some(parts.join("."))
+}
+
+#[test]
+fn base64url_segments_are_decoded_strictly() {
+    for alg in ["ES256", "ML-DSA-44"] {
+        let vector = load(&format!("jws/{alg}.json"));
+        let token = vector["token"].as_str().unwrap();
+        let keys = keys_of(&vector);
+        assert!(verify_compact_jws(token, &keys).is_ok(), "{alg}");
+        for segment in 0..3 {
+            if let Some(altered) = non_canonical(token, segment) {
+                assert!(verify_compact_jws(&altered, &keys).is_err(), "{alg}: segment {segment} with a non-canonical last character verified");
+            }
+        }
+        // A JWK member with a non-canonical last character is not a key.
+        let mut bad = keys.clone();
+        for key in &mut bad {
+            for name in ["x", "n", "pub"] {
+                if let Some(text) = key.get(name).and_then(|v| v.as_str()).map(str::to_string) {
+                    if let Some(altered) = non_canonical(&text, 0) {
+                        key.insert(name.to_string(), Value::String(altered));
+                    }
+                }
+            }
+        }
+        assert!(verify_compact_jws(token, &bad).is_err(), "{alg}: a JWK with a non-canonical member verified");
+    }
+}
+
+#[test]
+fn a_signature_method_with_parameters_is_refused() {
+    let vector = load("xml/ml-dsa-44.json");
+    let document = document_of(&vector);
+    let uri = vector["method_uri"].as_str().unwrap();
+    let with_context = document.replacen(&format!("Algorithm=\"{uri}\"/>"), &format!("Algorithm=\"{uri}\"><x:MLDSAContextString xmlns:x=\"http://www.aleksey.com/xmlsec/2025/12/xmldsig-more#\">AAAA</x:MLDSAContextString></ds:SignatureMethod>"), 1);
+    assert_ne!(with_context, document, "the vector's SignatureMethod is not self-closing");
+    let e = check_xml(&with_context, cert_of(&vector)).err().unwrap();
+    assert_eq!(e.code, "signature", "{e}");
+    assert!(e.message.contains("empty context"), "{e}");
+}
+
+#[test]
+fn a_message_with_too_many_signatures_is_refused() {
+    let vector = load("xml/rsa-sha256.json");
+    let document = document_of(&vector);
+    let junk = format!("<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:Reference URI=\"#{}\"/></ds:SignedInfo></ds:Signature>", signed_id(&document));
+    let at = document.rfind("</").unwrap();
+    let crowded = format!("{}<x:Junk xmlns:x=\"urn:example:junk\">{}</x:Junk>{}", &document[..at], junk.repeat(50), &document[at..]);
+    let e = check_xml(&crowded, cert_of(&vector)).err().unwrap();
+    assert_eq!(e.code, "signature", "{e}");
+    assert!(e.message.contains("at most"), "{e}");
+}
