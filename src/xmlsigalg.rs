@@ -1,17 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-//! XML Signature methods: which SignatureMethod URIs are accepted, the
-//! public key a configured certificate carries, and the check of a
-//! SignatureValue over the canonical SignedInfo octets.
+//! XML Signature methods: which SignatureMethod URIs are accepted and the
+//! public key a configured certificate carries. bergshamra verifies every
+//! one of them (`xmlprovider.rs`, as `cryptotable.rs` chooses).
 //!
 //! RSA and ECDSA URIs are RFC 9231's; the ML-DSA and SLH-DSA URIs come from
-//! draft-eastlake-rfc9231bis-xmlsec-uris-11 (pure, empty context). An ECDSA
-//! SignatureValue is the raw `r || s` of XML Signature 1.1; DER is accepted too.
+//! draft-eastlake-rfc9231bis-xmlsec-uris-11 (pure, empty context).
 
 #![allow(dead_code)]
 
-use crate::sigalg::{self, Curve, Hash, MlDsa, SlhDsa};
+use crate::sigalg::{Curve, MlDsa, SlhDsa};
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::traits::PublicKeyParts;
 use rsa::RsaPublicKey;
@@ -34,32 +33,10 @@ pub const XML_METHODS: &[&str] =
 /// The short names for error messages.
 pub const XML_METHOD_NAMES: &str = "rsa-sha256, rsa-sha384, rsa-sha512, ecdsa-sha256, ecdsa-sha384, ml-dsa-44, ml-dsa-65, ml-dsa-87, slh-dsa-sha2-128s";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Method {
-    Rsa(Hash),
-    Ecdsa(Hash),
-    MlDsa(MlDsa),
-    SlhDsa(SlhDsa),
-}
-
-fn method(uri: &str) -> Option<Method> {
-    Some(match uri {
-        RSA_SHA256 => Method::Rsa(Hash::Sha256),
-        RSA_SHA384 => Method::Rsa(Hash::Sha384),
-        RSA_SHA512 => Method::Rsa(Hash::Sha512),
-        ECDSA_SHA256 => Method::Ecdsa(Hash::Sha256),
-        ECDSA_SHA384 => Method::Ecdsa(Hash::Sha384),
-        ML_DSA_44 => Method::MlDsa(MlDsa::L44),
-        ML_DSA_65 => Method::MlDsa(MlDsa::L65),
-        ML_DSA_87 => Method::MlDsa(MlDsa::L87),
-        SLH_DSA_SHA2_128S => Method::SlhDsa(SlhDsa::Sha2_128s),
-        _ => return None,
-    })
-}
-
-/// Whether a SignatureMethod URI is one this module verifies.
+/// Whether a SignatureMethod URI is one the identity provider's signature
+/// may use.
 pub fn is_method(uri: &str) -> bool {
-    method(uri).is_some()
+    XML_METHODS.contains(&uri)
 }
 
 /// The public key of a configured signing certificate.
@@ -117,20 +94,5 @@ impl XmlKey {
             XmlKey::MlDsa(level, _) => format!("ML-DSA {level:?}"),
             XmlKey::SlhDsa(set, _) => format!("SLH-DSA {set:?}"),
         }
-    }
-}
-
-/// Verify `sig` over the canonical SignedInfo octets with the method the URI
-/// names. The key must be of the method's type (and, for ML-DSA and SLH-DSA,
-/// its parameter set).
-pub fn verify(key: &XmlKey, method_uri: &str, signed_info: &[u8], sig: &[u8]) -> bool {
-    match (method(method_uri), key) {
-        (Some(Method::Rsa(hash)), XmlKey::Rsa(key)) => sigalg::rsa_verify(key, hash, false, signed_info, sig),
-        (Some(Method::Ecdsa(hash)), XmlKey::Ec(curve, point)) => sigalg::ecdsa_verify(*curve, point, hash, signed_info, sig, true),
-        (Some(Method::MlDsa(level)), XmlKey::MlDsa(key_level, public)) if level == *key_level => {
-            sigalg::mldsa_verify(level, public, signed_info, &[], sig)
-        }
-        (Some(Method::SlhDsa(set)), XmlKey::SlhDsa(key_set, public)) if set == *key_set => sigalg::slhdsa_verify(set, public, signed_info, sig),
-        _ => false,
     }
 }
