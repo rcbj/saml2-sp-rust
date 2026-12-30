@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 //! Certificates for the service provider's keys of every type this library
-//! signs with or decrypts with: a minimal X.509 v3 builder (DER), because
-//! rcgen cannot hold an ML-DSA, SLH-DSA or ML-KEM key. A signing key's
-//! certificate is self-signed; an ML-KEM key cannot sign, so its certificate
-//! is issued by the service provider's signing key (keyUsage
-//! keyEncipherment, as RFC 9935 asks).
+//! signs with or decrypts with: a minimal X.509 v3 builder (DER). A signing
+//! key's certificate is self-signed; an ML-KEM key cannot sign, so its
+//! certificate is issued by the service provider's signing key (keyUsage
+//! keyEncipherment, as RFC 9935 asks). The RSA key pair of
+//! `create_self_signed_key_pair` is made here too (`CertSpec::tls`), with the
+//! extensions rcgen gave it before rcgen left the dependencies.
 
 use rsa::traits::PublicKeyParts;
 use time::OffsetDateTime;
@@ -157,6 +158,10 @@ pub(crate) struct CertSpec<'a> {
     pub days: i64,
     /// keyUsage: true digitalSignature, false keyEncipherment.
     pub signing: bool,
+    /// The RSA key pair's extensions instead: subjectAltName (when there are
+    /// URIs), keyUsage digitalSignature and keyEncipherment (critical), and
+    /// extKeyUsage serverAuth and clientAuth; no basicConstraints.
+    pub tls: bool,
 }
 
 /// A certificate for `spki`, issued by `issuer` (named `issuer_name`), DER.
@@ -175,16 +180,27 @@ pub(crate) fn certificate(spki: &[u8], spec: &CertSpec<'_>, issuer: &SigningKey,
         Some((cn, o)) => name(cn, o),
         None => subject.clone(),
     };
-    // keyUsage: digitalSignature (bit 0) or keyEncipherment (bit 2), critical.
-    let usage = if spec.signing { vec![0x03, 0x02, 0x07, 0x80] } else { vec![0x03, 0x02, 0x05, 0xa0] };
-    let mut extensions = vec![
-        seq(&[oid("2.5.29.15"), der_tlv(0x01, &[0xff]), der_tlv(0x04, &usage)]),
-        seq(&[oid("2.5.29.19"), der_tlv(0x04, &seq(&[]))]),
-    ];
-    if !spec.uris.is_empty() {
+    let san = (!spec.uris.is_empty()).then(|| {
         let names: Vec<Vec<u8>> = spec.uris.iter().map(|u| der_tlv(0x86, u.as_bytes())).collect();
-        extensions.push(seq(&[oid("2.5.29.17"), der_tlv(0x04, &seq(&names))]));
-    }
+        seq(&[oid("2.5.29.17"), der_tlv(0x04, &seq(&names))])
+    });
+    let extensions = if spec.tls {
+        // keyUsage digitalSignature (bit 0) and keyEncipherment (bit 2),
+        // critical; extKeyUsage serverAuth and clientAuth.
+        let mut extensions: Vec<Vec<u8>> = san.into_iter().collect();
+        extensions.push(seq(&[oid("2.5.29.15"), der_tlv(0x01, &[0xff]), der_tlv(0x04, &[0x03, 0x02, 0x05, 0xa0])]));
+        extensions.push(seq(&[oid("2.5.29.37"), der_tlv(0x04, &seq(&[oid("1.3.6.1.5.5.7.3.1"), oid("1.3.6.1.5.5.7.3.2")]))]));
+        extensions
+    } else {
+        // keyUsage: digitalSignature (bit 0) or keyEncipherment (bit 2), critical.
+        let usage = if spec.signing { vec![0x03, 0x02, 0x07, 0x80] } else { vec![0x03, 0x02, 0x05, 0xa0] };
+        let mut extensions = vec![
+            seq(&[oid("2.5.29.15"), der_tlv(0x01, &[0xff]), der_tlv(0x04, &usage)]),
+            seq(&[oid("2.5.29.19"), der_tlv(0x04, &seq(&[]))]),
+        ];
+        extensions.extend(san);
+        extensions
+    };
     let tbs_parts = |sig_alg: &[u8]| {
         seq(&[
             der_tlv(0xa0, &integer(&[2])),

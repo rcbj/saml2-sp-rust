@@ -14,6 +14,7 @@ mod encryption;
 mod error;
 mod events;
 mod http;
+mod http_url;
 mod joseprovider;
 mod jws;
 mod keys;
