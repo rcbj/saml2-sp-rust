@@ -187,7 +187,7 @@ pub(crate) fn validate_response(received: &Received, ctx: &ValidationContext<'_>
     }
     let (mut assertion, was_encrypted) = if encrypted.len() == 1 {
         let assertion_xml = decrypt_element(encrypted[0], ctx.decryption_keys, ctx.allow_cbc)?;
-        let parsed = parse_tree(&assertion_xml, "the decrypted assertion")?;
+        let parsed = crate::encryption::parse_decrypted(&assertion_xml, "the decrypted assertion")?;
         assert_unique_ids(&parsed)?;
         if parsed.ns != NS_SAML || parsed.name != "Assertion" {
             return Err(invalid("the EncryptedAssertion does not hold an Assertion"));
@@ -232,7 +232,7 @@ pub(crate) fn validate_response(received: &Received, ctx: &ValidationContext<'_>
     if name_id.is_none() {
         if let Some(encrypted_id) = one(subject, NS_SAML, "EncryptedID")? {
             let xml = decrypt_element(encrypted_id, ctx.decryption_keys, ctx.allow_cbc)?;
-            let parsed = parse_tree(&xml, "the decrypted NameID")?;
+            let parsed = crate::encryption::parse_decrypted(&xml, "the decrypted NameID")?;
             if parsed.ns != NS_SAML || parsed.name != "NameID" {
                 return Err(invalid("the EncryptedID does not hold a NameID"));
             }
@@ -327,7 +327,7 @@ pub(crate) fn validate_response(received: &Received, ctx: &ValidationContext<'_>
         let mut decrypted = Vec::new();
         for enc in kids(statement, NS_SAML, "EncryptedAttribute") {
             let xml = decrypt_element(enc, ctx.decryption_keys, ctx.allow_cbc)?;
-            let element = parse_tree(&xml, "the decrypted attribute")?;
+            let element = crate::encryption::parse_decrypted(&xml, "the decrypted attribute")?;
             if element.ns != NS_SAML || element.name != "Attribute" {
                 return Err(invalid("an EncryptedAttribute does not hold an Attribute"));
             }

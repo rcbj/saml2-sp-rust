@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{err, SamlError};
 use crate::events::string_of;
+use crate::joseprovider;
 use crate::sigalg;
 
 /// Every JWS `alg` a Security Event Token may carry: RSA (PKCS#1 v1.5 and PSS),
@@ -71,12 +72,24 @@ pub fn verify_compact_jws(token: &str, keys: &[Map<String, Value>]) -> Result<(M
         let which = if kid.is_empty() { String::new() } else { format!(" with kid {kid}") };
         return Err(err("signature", format!("the transmitter publishes no {} signing key{which}", kty)));
     }
-    let data = format!("{}.{}", parts[0], parts[1]);
-    let signature = b64url_decode(parts[2], "signature")?;
+    b64url_decode(parts[2], "signature")?;
+    // The provider (josekit, or this crate's own code for the algorithms
+    // josekit lacks) is the algorithm table's choice: joseprovider.rs.
     for jwk in candidates {
-        if sigalg::verify_jwk(jwk, &alg, data.as_bytes(), &signature) {
+        if kty == "RSA" && rsa_bits(jwk) < sigalg::RSA_MIN_BITS {
+            continue;
+        }
+        if joseprovider::verify_compact(token, jwk, &alg) {
             return Ok((header, payload));
         }
     }
     Err(err("signature", "the SET's signature does not verify against the transmitter's keys"))
+}
+
+/// The size of an RSA JWK's modulus `n` in bits (whole octets), 0 without one.
+fn rsa_bits(jwk: &Map<String, Value>) -> usize {
+    let n = jwk.get("n").and_then(|v| v.as_str()).and_then(|v| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(v).ok()).unwrap_or_default();
+    let n: &[u8] = &n[n.iter().take_while(|b| **b == 0).count()..];
+    // As rsa::RsaPublicKey::size(): whole octets of the modulus.
+    n.len() * 8
 }

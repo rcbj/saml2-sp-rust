@@ -9,10 +9,12 @@ mod canon;
 mod certgen;
 mod clock;
 mod config;
+mod cryptotable;
 mod encryption;
 mod error;
 mod events;
 mod http;
+mod joseprovider;
 mod jws;
 mod keys;
 mod metadata;
@@ -27,6 +29,7 @@ mod sigalg;
 mod sigsign;
 pub mod token_cache;
 mod xml;
+mod xmlprovider;
 mod xmlsigalg;
 mod xmlsign;
 
@@ -62,6 +65,8 @@ mod outbound_test;
 mod ssf_test;
 #[cfg(test)]
 mod concurrency_test;
+#[cfg(test)]
+mod provider_concurrency_test;
 #[cfg(test)]
 mod plain_http_test;
 #[cfg(test)]
