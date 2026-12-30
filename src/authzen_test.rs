@@ -249,7 +249,7 @@ fn the_table_decides_as_it_says_offline() {
     for phase in ["root", "application"] {
         let (_server, url) = stub(phase);
         let key = std::env::temp_dir().join(format!("saml2-sp-authzen-{phase}-{}.pem", std::process::id()));
-        std::fs::write(&key, rcgen::KeyPair::generate().unwrap().serialize_pem()).unwrap();
+        std::fs::write(&key, rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap().serialize_pem()).unwrap();
         let section = json!({"name": "pep-azn", "mode": "local", "assertionKey": key.to_string_lossy(), "pdpUrl": url,
             "heartbeatIntervalMs": 60000, "pollIntervalMs": 60000, "decisionRecords": false, "supportedObligations": table["supportedObligations"]});
         let mut extra = Map::new();

@@ -93,7 +93,7 @@ fn key_file(tag: &str, pem: &str) -> String {
 
 /// A fresh EC P-256 key, PKCS #8 PEM: the PEP's own.
 fn ec_pem() -> String {
-    rcgen::KeyPair::generate().unwrap().serialize_pem()
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap().serialize_pem()
 }
 
 fn pep_section(pdp: &Pdp, tag: &str, extra: Value) -> Value {

@@ -35,22 +35,22 @@ fn ca_params(name: &str) -> CertificateParams {
 }
 
 fn chain() -> Chain {
-    let root_key = KeyPair::generate().expect("key");
+    let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
     let root_params = ca_params("test Root CA");
     let root = root_params.self_signed(&root_key).expect("root");
     let root_issuer = Issuer::from_params(&root_params, &root_key);
 
-    let intermediate_key = KeyPair::generate().expect("key");
+    let intermediate_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
     let intermediate_params = ca_params("test Intermediate CA");
     let intermediate = intermediate_params.signed_by(&intermediate_key, &root_issuer).expect("intermediate");
     let intermediate_issuer = Issuer::from_params(&intermediate_params, &intermediate_key);
 
-    let issuing_key = KeyPair::generate().expect("key");
+    let issuing_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
     let issuing_params = ca_params("test TLS Issuing CA");
     let issuing = issuing_params.signed_by(&issuing_key, &intermediate_issuer).expect("issuing");
     let issuing_issuer = Issuer::from_params(&issuing_params, &issuing_key);
 
-    let leaf_key = KeyPair::generate().expect("key");
+    let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
     let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()]).expect("params");
     leaf_params.distinguished_name = rcgen::DistinguishedName::new();
     leaf_params.distinguished_name.push(DnType::CommonName, "127.0.0.1");
