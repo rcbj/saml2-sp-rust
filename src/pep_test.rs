@@ -535,6 +535,46 @@ fn a_poll_that_finishes_after_stop_leaves_the_stream_down() {
     assert_eq!(pep.status().event_stream, crate::pep::EventStream::Down);
 }
 
+/// A scheduled iteration whose poll is still in flight across a `stop` and
+/// a new `start` (which does not wait for the stop) schedules nothing when
+/// its poll finishes: only the new start's iteration schedules the next poll.
+/// With a 1 ms interval, the first poll after `start` returns is a scheduled
+/// iteration's; it is held until the stop and the new start have happened.
+#[test]
+fn an_iteration_overtaken_by_stop_and_start_schedules_nothing() {
+    let pdp = start_pdp();
+    let tx = start_transmitter(false);
+    let sp = create(json!({"pep": pep_section(&pdp, "overtaken", json!({"permitCacheMs": 30000}))})).unwrap();
+    let receiver = SignalsReceiver::new(ReceiverOptions {
+        transmitter: tx.url.clone(),
+        on_end_sessions: Some(Arc::new(|_: &[String], _: &crate::SignalEvent| Ok(()))),
+        poll_interval_ms: 1,
+        log: Some(Arc::new(Quiet)),
+        pep: sp.pep().cloned(),
+        ..ReceiverOptions::default()
+    })
+    .unwrap();
+    let pep = sp.pep().cloned().unwrap();
+    receiver.start().unwrap();
+    let started = receiver.epoch();
+    let hold = receiver.hold_next_poll_across(2);
+    // A scheduled iteration's poll has its answer and waits.
+    hold.wait_until_held();
+    let stopping = {
+        let receiver = receiver.clone();
+        std::thread::spawn(move || receiver.stop())
+    };
+    // The stop has counted itself and waits for the held iteration; the new
+    // start does not wait for it.
+    receiver.wait_for_epoch(started + 1);
+    receiver.start().unwrap();
+    stopping.join().unwrap();
+    assert_eq!(receiver.stale_schedules(), 0, "an overtaken iteration scheduled a poll");
+    assert_eq!(pep.status().event_stream, crate::pep::EventStream::Requested, "the new start's stream");
+    receiver.stop();
+    assert_eq!(pep.status().event_stream, crate::pep::EventStream::Down);
+}
+
 struct Quiet;
 impl crate::Logger for Quiet {
     fn info(&self, _: &str) {}

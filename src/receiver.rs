@@ -194,6 +194,8 @@ struct Sched {
 /// For a test: a poll held until `stop` (see `SignalsReceiver::hold_next_poll`).
 #[cfg(test)]
 pub(crate) struct PollHold {
+    /// How many starts and stops the held poll waits for.
+    epochs: u64,
     held: Mutex<bool>,
     wake: Condvar,
 }
@@ -247,6 +249,10 @@ struct Inner {
     /// before it is reported, until `stop` has been called.
     #[cfg(test)]
     poll_hold: Mutex<Option<Arc<PollHold>>>,
+    /// For a test: how many iterations scheduled the next poll from a
+    /// generation that was no longer the current one.
+    #[cfg(test)]
+    stale_schedules: std::sync::atomic::AtomicUsize,
 }
 
 /// Polls one RFC 8936 stream of CAEP and RISC events.
@@ -337,6 +343,8 @@ impl SignalsReceiver {
                 epoch_changed: Condvar::new(),
                 #[cfg(test)]
                 poll_hold: Mutex::new(None),
+                #[cfg(test)]
+                stale_schedules: std::sync::atomic::AtomicUsize::new(0),
             }),
         })
     }
@@ -578,13 +586,43 @@ impl SignalsReceiver {
     /// and before it is reported, until `stop` has been called.
     #[cfg(test)]
     pub(crate) fn hold_next_poll(&self) -> Arc<PollHold> {
-        let hold = Arc::new(PollHold { held: Mutex::new(false), wake: Condvar::new() });
+        self.hold_next_poll_across(1)
+    }
+
+    /// For a test: as `hold_next_poll`, but the poll is held until
+    /// `epochs` starts and stops have happened (2: a stop and a new start).
+    #[cfg(test)]
+    pub(crate) fn hold_next_poll_across(&self, epochs: u64) -> Arc<PollHold> {
+        let hold = Arc::new(PollHold { epochs, held: Mutex::new(false), wake: Condvar::new() });
         *self.inner.poll_hold.lock().expect("hold") = Some(Arc::clone(&hold));
         hold
     }
 
+    /// For a test: the count of starts and stops so far.
+    #[cfg(test)]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.inner.sched.lock().expect("sched").epoch
+    }
+
+    /// For a test: waits until the count of starts and stops is `epoch`.
+    #[cfg(test)]
+    pub(crate) fn wait_for_epoch(&self, epoch: u64) {
+        let mut sched = self.inner.sched.lock().expect("sched");
+        while sched.epoch < epoch {
+            sched = self.inner.epoch_changed.wait(sched).expect("sched");
+        }
+    }
+
+    /// For a test: how many iterations scheduled a poll from a generation
+    /// that was no longer the current one.
+    #[cfg(test)]
+    pub(crate) fn stale_schedules(&self) -> usize {
+        self.inner.stale_schedules.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// For a test: waits, if `hold_next_poll` asked for it, until the start
-    /// the poll began in (`epoch`) has ended.
+    /// the poll began in (`epoch`) has ended (and, with
+    /// `hold_next_poll_across`, the starts and stops after it).
     #[cfg(test)]
     fn hold_until_stop(&self, epoch: u64) {
         let Some(hold) = self.inner.poll_hold.lock().expect("hold").take() else {
@@ -593,7 +631,7 @@ impl SignalsReceiver {
         *hold.held.lock().expect("hold") = true;
         hold.wake.notify_all();
         let mut sched = self.inner.sched.lock().expect("sched");
-        while sched.epoch == epoch {
+        while sched.epoch < epoch + hold.epochs {
             sched = self.inner.epoch_changed.wait(sched).expect("sched");
         }
     }
@@ -638,11 +676,18 @@ impl SignalsReceiver {
             Ok(true) => delay = Duration::ZERO,
             Ok(false) => {}
         }
-        let generation = {
+        // Checked again after the poll: a stop (and a new start, which does
+        // not wait for the stop) may have come while it ran, and only the
+        // iteration of the current generation schedules the next one.
+        let next = {
             let mut sched = self.inner.sched.lock().expect("sched");
-            if !sched.running {
+            if !sched.running || sched.generation != generation {
                 self.inner.gate.done();
                 return;
+            }
+            #[cfg(test)]
+            if sched.generation != generation {
+                self.inner.stale_schedules.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             sched.generation += 1;
             sched.generation
@@ -652,7 +697,7 @@ impl SignalsReceiver {
             if !delay.is_zero() {
                 thread::sleep(delay);
             }
-            again.iteration(generation);
+            again.iteration(next);
         });
         self.inner.gate.done();
     }
