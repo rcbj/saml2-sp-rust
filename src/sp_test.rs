@@ -435,7 +435,7 @@ fn the_receiver_has_its_own_tls_client_identity_or_falls_back_to_the_sp_key_pair
     assert!(!plain.ssf_client_is_separate());
     assert_eq!((tls.cert.as_str(), tls.key.as_str()), (plain.certificate_pem.as_str(), plain.private_key_pem.as_str()), "no ssf client: the SP key pair");
 
-    let ec = rcgen::KeyPair::generate().unwrap();
+    let ec = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     params.distinguished_name.push(rcgen::DnType::CommonName, "realm-issued");
     let cert = params.self_signed(&ec).unwrap().pem();
