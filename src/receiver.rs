@@ -345,8 +345,17 @@ impl SignalsReceiver {
     /// queue its Add first, and the transmitter would hear Add then Remove and
     /// stop sending events about a person who is signed in.
     fn forget(&self, local_id: &str) {
+        self.forget_with(local_id, None);
+    }
+
+    // `marker`: take the session only while it still carries it.
+    fn forget_with(&self, local_id: &str, marker: Option<&str>) {
         let mut calls = self.inner.subject_calls.lock().expect("subject calls");
-        let Some(record) = self.inner.index.take(local_id) else { return };
+        let taken = match marker {
+            Some(marker) => self.inner.index.take_if_marker(local_id, marker),
+            None => self.inner.index.take(local_id),
+        };
+        let Some(record) = taken else { return };
         if !self.inner.add_subjects {
             return;
         }
@@ -717,7 +726,7 @@ impl SignalsReceiver {
                 txn,
             };
             if ends {
-                let before: Vec<_> = sessions.iter().map(|local_id| self.inner.index.stamp(local_id)).collect();
+                let before: Vec<_> = sessions.iter().map(|local_id| self.inner.index.marker(local_id)).collect();
                 if let Err(error) = (self.inner.on_end)(&sessions, &signal) {
                     self.inner.log.error(&format!("ssf: onEndSessions threw for {event_type} (SET {jti} is still acknowledged): {error}"));
                     ends = false;
@@ -725,10 +734,11 @@ impl SignalsReceiver {
                 }
                 if ends {
                     // A sign-in tracked again while the callback ran is a
-                    // new one, and stays followed.
-                    for (local_id, stamp) in sessions.iter().zip(&before) {
-                        if self.inner.index.stamp(local_id) == *stamp {
-                            self.forget(local_id);
+                    // new one, and stays followed: each is taken only while
+                    // it still carries the marker read before.
+                    for (local_id, marker) in sessions.iter().zip(&before) {
+                        if let Some(marker) = marker {
+                            self.forget_with(local_id, Some(marker));
                         }
                     }
                 }

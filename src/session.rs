@@ -126,10 +126,15 @@ impl MemorySessionIndex {
         self.sealed.created_at_ms(local_id)
     }
 
-    /// What `local_id`'s tracking is now: its sign-in time and the marker
-    /// of its last write. Unchanged across a callback, nobody re-tracked it.
-    pub fn stamp(&self, local_id: &str) -> (Option<u64>, Option<String>) {
-        (self.sealed.created_at_ms(local_id), self.sealed.marker(local_id))
+    /// The marker of `local_id`'s last write (every track changes it).
+    pub fn marker(&self, local_id: &str) -> Option<String> {
+        self.sealed.marker(local_id)
+    }
+
+    /// Takes `local_id` only while it still carries `marker`: atomic
+    /// against a track landing at any moment before the delete.
+    pub fn take_if_marker(&self, local_id: &str, marker: &str) -> Option<SessionRecord> {
+        self.sealed.take_if_marker(local_id, marker).as_ref().and_then(SessionRecord::from_value)
     }
 
     pub fn by_person(&self, person: &str) -> Vec<String> {
