@@ -87,7 +87,8 @@ impl MemorySessionIndex {
             session.email = session.email.to_ascii_lowercase();
         }
         let facets = [("person", session.person.as_str()), ("email", session.email.as_str()), ("idp_session", session.idp_session.as_str())];
-        self.sealed.put(&session.local_id, &session.to_value(), &facets);
+        // The expiry lets the bound remove an expired session first.
+        self.sealed.put_until(&session.local_id, &session.to_value(), &facets, session.expires_at_ms.filter(|at| *at > 0).map(|at| at as u64));
     }
 
     pub fn remove(&self, local_id: &str) {

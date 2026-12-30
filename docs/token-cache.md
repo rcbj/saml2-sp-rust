@@ -15,7 +15,7 @@ This library keeps no OAuth tokens. It keeps two kinds of state in the process. 
 | Session index sealed in memory | **On**: every record is AES-256-GCM under a random key generated for the index and held only in memory | Nothing to set |
 | Hashed keys | **On**: records are found by HMACs of the local session id, person, email and identity provider session. The replay cache keys assertions by an HMAC of the assertion id | Nothing to set |
 | Lifetimes | Unchanged: a record's `expires_at`, an assertion's `NotOnOrAfter`, checked at read | As before |
-| Size bounds | Unchanged: past the bound the oldest record goes, and a full replay cache refuses a new assertion | `MemorySessionIndex::new(max)`, `MemoryReplayCache::new(max)` |
+| Size bounds | Past the bound an expired record goes first, then the oldest, and a full replay cache refuses a new assertion | `MemorySessionIndex::new(max)`, `MemoryReplayCache::new(max)` |
 | Compare-and-set | **On**: concurrent takers of one record get it once, and index updates do not lose members | Nothing to set |
 | Redaction in `Debug` | **On**: the local session id (the application's session handle) prints `[redacted]`, and no key is ever printed | Nothing to set |
 | Wiping keys and plaintext buffers (`zeroize`) | **On** | Nothing to set |
@@ -41,6 +41,16 @@ An application that wants `credential-change`, `token-claims-change` or `identif
 ## State of the application's own
 
 An application that keeps its sessions in a store several processes share can use the same building blocks. `SealedCache` takes a `CacheBackend`: `MemoryBackend`, or your Redis or SQL store with an optional `compare_and_set`. It also takes a `CacheKeyProvider`: `MemoryKeyProvider`, `StaticKeyProvider` for several processes with rotation by `kid`, or your KMS. `by_id` answers `Ok(None)` for an unknown `kid` and `Err` when the KMS is down. Either is a miss that keeps the entry; only a malformed or unauthenticated entry is deleted. Each entry carries a random generation, and the version a read reports combines it with your store's version. So a compare-and-set cannot land on an entry that was deleted and created again, even in a store whose versions restart at 1. `Lifetimes` sets the idle and absolute limits (24 hours and 30 days by default, `0` for off). This crate never depends on a KMS or store SDK.
+
+
+## Indexes, bounds and versions
+
+- An index list (person, session or grant to entries) is never read as empty, and never overwritten, while its key is unavailable. The operation reports `KeyUnavailable` instead.
+- An entry is listed in its indexes before it is written. A listed member whose entry does not exist yet is not pruned for 60 seconds. So a failure part-way leaves a listed entry that does not exist, never a stored entry that an event cannot find.
+- At the size bound, an entry past its expiry goes first, then the oldest-written. The choice is made from plaintext, identifier-free metadata, without opening any entry. A sealed index removes an entry together with its index rows, and a live entry's index row is never dropped to make room.
+- Versions are below 2^53, so they survive JSON, and they are never reused.
+- Base64url is canonical: a padded or otherwise non-canonical envelope is malformed.
+- An account-wide event that names `{user, session}` ends every session of the person. Only CAEP `session-revoked` is narrowed to the session it names.
 
 ## Wiping
 

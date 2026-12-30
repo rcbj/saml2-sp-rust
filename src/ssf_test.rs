@@ -649,3 +649,28 @@ fn each_ending_event_ends_exactly_the_persons_sessions() {
     let record = index.get("kept-1").unwrap();
     assert!(!format!("{record:?}").contains("kept-1"), "the local session id is redacted");
 }
+
+/// An account-wide event that names `{user, session}` ends every session of
+/// the person; only CAEP session-revoked is narrowed to the session.
+#[test]
+fn an_account_wide_event_naming_a_session_ends_every_session_of_the_person() {
+    let stub = start_transmitter(false);
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let rx = receiver(&stub.url, Arc::new(move |ids, _| { ended_cb.lock().unwrap().extend(ids.iter().cloned()); Ok(()) }), None, None);
+    rx.start().unwrap();
+    rx.stop();
+    rx.track("H-1", &login_of("hank", "IDP-H1"), None);
+    rx.track("H-2", &login_of("hank", "IDP-H2"), None);
+    let subject = json!({"format": "complex", "user": {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:hank"}, "session": {"format": "opaque", "id": "IDP-H1"}});
+    stub.put_set(event("session_revoked"), subject.clone(), Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["H-1".to_string()], "session-revoked: the one session");
+    rx.track("H-1", &login_of("hank", "IDP-H1"), None);
+    ended.lock().unwrap().clear();
+    stub.put_set(event("account_disabled"), subject, Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    let mut gone = ended.lock().unwrap().clone();
+    gone.sort();
+    assert_eq!(gone, vec!["H-1".to_string(), "H-2".to_string()], "account-disabled: every session");
+}

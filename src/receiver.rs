@@ -731,11 +731,15 @@ impl SignalsReceiver {
         if event_type == event("verification") || event_type == event("stream_updated") {
             return Vec::new();
         }
+        let mut by_session = Vec::new();
         if let Some(idp_session) = subject.get("idp_session").filter(|s| !s.is_empty()) {
             let found = self.inner.index.by_idp_session(idp_session);
-            if !found.is_empty() || event_type == event("session_revoked") {
+            // Only CAEP session-revoked is about one session; every other
+            // event naming `{user, session}` is about the whole account.
+            if event_type == event("session_revoked") {
                 return found;
             }
+            by_session = found;
         }
         if let Some(person) = subject.get("person").filter(|s| !s.is_empty()) {
             return self.inner.index.by_person(person);
@@ -743,7 +747,8 @@ impl SignalsReceiver {
         if let Some(email) = subject.get("email").filter(|s| !s.is_empty()) {
             return self.inner.index.by_email(email);
         }
-        Vec::new()
+        // An account-wide event that names only a session: that session.
+        by_session
     }
 
     /// Asks the transmitter to deliver a verification event.
