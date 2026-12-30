@@ -396,3 +396,40 @@ fn a_decrypted_document_is_not_an_element() {
     let e = decrypt_element(&parse_tree(&xml, "t").unwrap(), &[key], false).unwrap_err();
     assert_eq!(e.message, DECRYPT_FAILED);
 }
+
+#[test]
+fn concat_kdf_bit_strings_are_read_as_ascii_hex_digits_only() {
+    let text = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/tests/outbound/xmlenc/enc-ec-p256__aes256-gcm.json")).unwrap();
+    let vector: Value = serde_json::from_str(&text).unwrap();
+    let key = DecryptionKey::from_pem(vector["recipient_private_key_pem"].as_str().unwrap()).unwrap();
+    let xml = vector["encrypted_xml"].as_str().unwrap();
+    let at = xml.find("AlgorithmID=\"").unwrap() + "AlgorithmID=\"".len();
+    let end = at + xml[at..].find('"').unwrap();
+    for value in ["a\u{e9}0", "+0", "0g"] {
+        let altered = format!("{}{}{}", &xml[..at], value, &xml[end..]);
+        let e = decrypt_element(&parse_tree(&altered, "t").unwrap(), &[key.clone()], false).unwrap_err();
+        assert_eq!(e.code, "decryption", "{value}: {e}");
+        assert!(e.message.contains("AlgorithmID is not a whole-octet hex bit string"), "{value}: {e}");
+    }
+}
+
+#[test]
+fn a_decrypted_byte_order_mark_is_not_an_element() {
+    let (key, public) = rsa_key();
+    let content_key = [9u8; 32];
+    let wrapped = public.encrypt(&mut rand::rng(), rsa::Oaep::<sha1::Sha1>::new(), &content_key).unwrap();
+    let method = "<xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"/>";
+    for plain in ["\u{feff}<?xml version=\"1.0\"?><saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a\"/>", "\u{feff}<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a\"/>"] {
+        let xml = encrypted_by_hand(plain, "http://www.w3.org/2009/xmlenc11#aes256-gcm", 32, method, &wrapped, &gcm(&content_key, plain.as_bytes()));
+        let e = decrypt_element(&parse_tree(&xml, "t").unwrap(), &[key.clone()], false).unwrap_err();
+        assert_eq!(e.message, DECRYPT_FAILED);
+    }
+}
+
+#[test]
+fn decrypted_content_that_does_not_parse_is_the_one_error() {
+    for text in ["<!DOCTYPE x [<!ENTITY e \"e\">]><saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"/>", "<saml:Assertion", "not xml"] {
+        let e = crate::encryption::parse_decrypted(text, "the decrypted assertion").unwrap_err();
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("decryption", DECRYPT_FAILED), "{text}");
+    }
+}

@@ -267,8 +267,12 @@ fn mlkem_decaps(level: u16, seed: &[u8; 64], ct: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+/// A ConcatKDFParams bit string: ASCII hex digits only, a whole number of
+/// octets, the first the padding count (which must be 0).
 fn hex_bits(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    // Checked before slicing: a multi-octet character would split mid-char,
+    // and from_str_radix alone would take a sign ("+0").
+    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let bytes: Option<Vec<u8>> = (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect();
@@ -435,6 +439,12 @@ fn content_key(transport: &Transport, key: &DecryptionKey) -> Option<Vec<u8>> {
     }
 }
 
+/// The decrypted element, parsed. Anything that does not parse (a DOCTYPE
+/// included) is the one decryption error.
+pub(crate) fn parse_decrypted(xml: &str, what: &str) -> Result<Elem, SamlError> {
+    crate::canon::parse_tree(xml, what).map_err(|_| failed())
+}
+
 /// Decrypt an EncryptedAssertion / EncryptedID / EncryptedAttribute.
 pub(crate) fn decrypt_element(encrypted: &Elem, keys: &[DecryptionKey], allow_cbc: bool) -> Result<String, SamlError> {
     let data = one(encrypted, NS_XENC, "EncryptedData")?.ok_or_else(|| refused(format!("<{}> has no EncryptedData", encrypted.name)))?;
@@ -465,8 +475,9 @@ pub(crate) fn decrypt_element(encrypted: &Elem, keys: &[DecryptionKey], allow_cb
         if let Some(plain) = xmlprovider::decrypt_with_content_key(&xml, &content) {
             let plain = String::from_utf8(plain).map_err(|_| failed())?;
             // The decrypted element is put back as it is; a document of its
-            // own (an XML declaration) is not an element.
-            if plain.trim_start().starts_with("<?xml") {
+            // own (an XML declaration, or a byte order mark) is not an element.
+            let start = plain.trim_start();
+            if start.starts_with('\u{FEFF}') || start.starts_with("<?xml") {
                 return Err(failed());
             }
             return Ok(plain);
