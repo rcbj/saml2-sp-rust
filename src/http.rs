@@ -322,7 +322,9 @@ mod userinfo_tests {
     /// carries a URL is followed, and a network-path one with userinfo is not.
     #[test]
     fn only_an_authority_holds_userinfo() {
-        for location in ["/login?next=https://u@h.example/", "?next=http://u:p@h.example/", "login#https://u@h.example/", "https://h.example/?next=https://u@x.example/"] {
+        // A Location with a scheme and too little after it ("https:") is no
+        // authority, and reading it does not panic.
+        for location in ["/login?next=https://u@h.example/", "?next=http://u:p@h.example/", "login#https://u@h.example/", "https://h.example/?next=https://u@x.example/", "https:", "https:/", "a:x\u{e9}"] {
             assert!(super::refuse_userinfo(location, "test").is_ok(), "{location}");
         }
         for location in ["//u:p@h.example/", "https://u@h.example/", "HTTPS://u@h.example/", "http://localhost:80@h.example/"] {
