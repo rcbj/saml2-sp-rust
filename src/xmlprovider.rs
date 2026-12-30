@@ -18,8 +18,6 @@
 
 pub(crate) use bergshamra::c14n::C14nMode;
 use bergshamra::dsig::verify::verify_all_document_with_source;
-use bergshamra::crypto::keytransport::KeyTransportAlgorithm as _;
-use bergshamra::crypto::keywrap::KeyWrapAlgorithm as _;
 use bergshamra::keys::loader;
 use bergshamra::xml::{uppsala, NodeId, NodeSet};
 use bergshamra::{DsigContext, EncContext, Key, KeysManager, VerifyResult};

@@ -21,7 +21,7 @@
 use rsa::PrivateKey as RsaPrivateKey;
 use sha2::{Sha256, Sha384, Sha512};
 
-use crate::cryptotable::{self, Kind, Provider};
+use crate::cryptotable::{self, Kind};
 use crate::error::{err, SamlError};
 use crate::keys::b64_decode;
 use crate::sigalg::Curve;
