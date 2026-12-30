@@ -17,7 +17,6 @@ categories = ["authentication"]
 aes = "0.9"
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 # XML decryption with ECDH-ES (AES key wrap) and ML-KEM (HKDF), src/encryption.rs.
-aes-kw = "0.3"
 hkdf = "0.13"
 ml-kem = "0.3.8"
 anyhow = "1"
@@ -25,8 +24,9 @@ base64 = "0.23"
 cbc = "0.2"
 cipher = "0.5"
 ed25519-dalek = "3"
-# Ed448, ES256K, P-521, ML-DSA, SLH-DSA and the composites (src/sigalg.rs,
-# src/xmlsigalg.rs). ed448-goldilocks is the only Ed448 implementation on the
+# Ed448, ES256K, P-521, ML-DSA, SLH-DSA and the composites: signing
+# (src/sigsign.rs) and the post-quantum verification (src/sigalg.rs).
+# ed448-goldilocks is the only Ed448 implementation on the
 # signature 3 / RustCrypto 0.14 generation and is a pre-release, so it is pinned exactly.
 ed448-goldilocks = { version = "=0.14.0-pre.15", features = ["signing"] }
 flate2 = "1"
