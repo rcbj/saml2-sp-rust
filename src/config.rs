@@ -331,8 +331,9 @@ fn ssf_client(ssf: Option<&Value>, base: &Path) -> Result<Option<(String, String
         (Some(cert), Some(key)) => {
             let cert = material(&cert, base, "ssf.clientCertificate")?;
             let key = material(&key, base, "ssf.clientKey")?;
-            native_tls::Identity::from_pkcs8(cert.as_bytes(), key.as_bytes())
-                .map_err(|e| err("config", format!("ssf.clientCertificate and ssf.clientKey are not a usable TLS client identity: {e}")))?;
+            if let Some(problem) = crate::http::client_identity_problem(&cert, &key) {
+                return Err(err("config", format!("ssf.clientCertificate and ssf.clientKey are not a usable TLS client identity: {problem}")));
+            }
             Ok(Some((cert, key)))
         }
         _ => Err(err("config", "ssf.clientCertificate and ssf.clientKey go together: give both, or neither to use the SP key pair")),
