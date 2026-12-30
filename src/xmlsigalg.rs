@@ -14,7 +14,7 @@ use crate::sigalg::{Curve, MlDsa, SlhDsa};
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::traits::PublicKeyParts;
 use rsa::RsaPublicKey;
-use x509_parser::prelude::FromDer;
+use x509_cert::der::Decode;
 
 pub const RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
 pub const RSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384";
@@ -53,14 +53,14 @@ impl XmlKey {
     /// P-384 / P-521, ML-DSA-44/65/87 (RFC 9881) or SLH-DSA-SHA2-128s /
     /// SLH-DSA-SHAKE-128s (RFC 9909). `None` for anything else.
     pub fn from_certificate(der: &[u8]) -> Option<XmlKey> {
-        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).ok()?;
-        let spki = cert.public_key();
-        let bits: &[u8] = &spki.subject_public_key.data;
-        let oid = spki.algorithm.algorithm.to_id_string();
+        let cert = x509_cert::Certificate::from_der(der).ok()?;
+        let spki = cert.tbs_certificate().subject_public_key_info();
+        let bits: &[u8] = spki.subject_public_key.raw_bytes();
+        let oid = spki.algorithm.oid.to_string();
         Some(match oid.as_str() {
             "1.2.840.113549.1.1.1" => XmlKey::Rsa(RsaPublicKey::from_pkcs1_der(bits).ok()?),
             "1.2.840.10045.2.1" => {
-                let curve_oid = spki.algorithm.parameters.as_ref()?.as_oid().ok()?.to_id_string();
+                let curve_oid = spki.algorithm.parameters.as_ref()?.decode_as::<x509_cert::spki::ObjectIdentifier>().ok()?.to_string();
                 let curve = match curve_oid.as_str() {
                     "1.2.840.10045.3.1.7" => Curve::P256,
                     "1.3.132.0.34" => Curve::P384,

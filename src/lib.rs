@@ -14,6 +14,7 @@ mod encryption;
 mod error;
 mod events;
 mod http;
+mod http_url;
 mod joseprovider;
 mod jws;
 mod keys;
@@ -78,3 +79,5 @@ mod trust_chain_test;
 mod pep_test;
 #[cfg(all(test, feature = "local"))]
 mod authzen_test;
+#[cfg(test)]
+mod x509_strictness_test;

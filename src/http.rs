@@ -8,6 +8,7 @@ use std::time::Duration;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::{err, SamlError};
+use crate::http_url::{without_userinfo, HttpUrl};
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -42,7 +43,8 @@ pub(crate) fn send(raw_url: &str, method: &str, headers: &[(&str, &str)], body: 
     let mut body = body.to_string();
     let mut hop = 0;
     let (status, response) = loop {
-        let url = url::Url::parse(&target).map_err(|e| err(code, format!("{raw_url}: {e}")))?;
+        refuse_userinfo(&target, code)?;
+        let url = HttpUrl::parse(&target).map_err(|e| err(code, format!("{raw_url}: {e}")))?;
         refuse_plain_http_off_loopback(&url, code)?;
         let uri = dialled_uri(&url, code)?;
         let mut request = ureq::http::Request::builder().method(method.as_str()).uri(uri);
@@ -70,6 +72,7 @@ pub(crate) fn send(raw_url: &str, method: &str, headers: &[(&str, &str)], body: 
         if matches!(status, 301 | 302 | 303 | 307 | 308) && hop < MAX_REDIRECTS {
             let location = response.headers().get("location").and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
             refuse_whitespace_or_control(&location, code)?;
+            refuse_userinfo(&location, code)?;
             if let Some(next) = url.join(&location).ok().filter(|_| !location.is_empty()) {
                 // As ureq does: never from https down to http, and never to
                 // anything but http(s); then the 3xx is the answer.
@@ -115,21 +118,21 @@ fn is_timeout(error: &ureq::Error) -> bool {
 
 /// The request URI ureq will dial, built from the URL the checks above read.
 ///
-/// ureq 3 parses `http::Uri`, not the url crate's `Url` that the loopback
-/// check and the redirect join use, so the two parsers must agree on what is
-/// dialled: the URI is parsed from the url crate's own serialization, and it
-/// is refused unless its scheme, host and port are the ones that were
+/// ureq 3 parses `http::Uri`, not the `HttpUrl` (src/http_url.rs) that the
+/// loopback check and the redirect join use, so the two parsers must agree on
+/// what is dialled: the URI is parsed from `HttpUrl`'s own serialization, and
+/// it is refused unless its scheme, host and port are the ones that were
 /// checked. Nothing here resolves a name.
-fn dialled_uri(url: &url::Url, code: &str) -> Result<ureq::http::Uri, SamlError> {
+fn dialled_uri(url: &HttpUrl, code: &str) -> Result<ureq::http::Uri, SamlError> {
     let uri: ureq::http::Uri = url.as_str().parse().map_err(|_| err(code, "the URL is refused: it cannot be dialled as written"))?;
     let bare = |host: &str| host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     let same_scheme = uri.scheme_str() == Some(url.scheme());
-    let same_host = uri.host().map(bare) == url.host_str().map(bare);
+    let same_host = uri.host().map(bare) == Some(bare(url.host_str()));
     let default_port = match url.scheme() {
         "https" => 443,
         _ => 80,
     };
-    let same_port = uri.port_u16().unwrap_or(default_port) == url.port_or_known_default().unwrap_or(default_port);
+    let same_port = uri.port_u16().unwrap_or(default_port) == url.port_or_default();
     if !(same_scheme && same_host && same_port) {
         return Err(err(code, "the URL is refused: it does not name one host unambiguously"));
     }
@@ -153,22 +156,38 @@ fn refuse_whitespace_or_control(raw: &str, code: &str) -> Result<(), SamlError> 
 /// the name localhost, where the bytes never leave the machine. The URL is the
 /// one ureq will dial (`dialled_uri` holds the two parsers to the same
 /// scheme, host and port), and nothing here resolves a name.
-/// A URL with userinfo is never loopback, so `http://localhost:80@host/` cannot
-/// pass as localhost. The message names the scheme and host[:port] only: never
-/// userinfo, path, query or a secret.
-fn refuse_plain_http_off_loopback(url: &url::Url, code: &str) -> Result<(), SamlError> {
+/// A URL with userinfo is refused by `HttpUrl::parse` before it gets here, so
+/// `http://localhost:80@host/` cannot pass as localhost. The message names the
+/// scheme and host[:port] only: never path, query or a secret.
+fn refuse_plain_http_off_loopback(url: &HttpUrl, code: &str) -> Result<(), SamlError> {
     if url.scheme() != "http" {
         return Ok(());
     }
-    let host = url.host_str().unwrap_or("");
-    if url.username().is_empty() && url.password().is_none() && is_loopback_host(host) {
+    if is_loopback_host(url.host_str()) {
         return Ok(());
     }
+    Err(plain_http_refused(url, code))
+}
+
+/// Refuses a URL with userinfo (`user:pass@host`), which is never sent. A
+/// plain http one is refused as plain http to the host after the `@`, which
+/// is never loopback however it is named, so `http://localhost:80@host/`
+/// reads as `http://host`; neither message shows the userinfo.
+fn refuse_userinfo(raw: &str, code: &str) -> Result<(), SamlError> {
+    let Some(bare) = without_userinfo(raw) else { return Ok(()) };
+    match HttpUrl::parse(&bare) {
+        Ok(url) if url.scheme() == "http" => Err(plain_http_refused(&url, code)),
+        _ => Err(err(code, "the URL is refused: it holds userinfo (user@host)")),
+    }
+}
+
+fn plain_http_refused(url: &HttpUrl, code: &str) -> SamlError {
+    let host = url.host_str();
     let shown = match url.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
     };
-    Err(err(code, format!("http://{shown} is refused: plain http is allowed only to a loopback host (127.0.0.0/8, ::1, localhost); use https")))
+    err(code, format!("http://{shown} is refused: plain http is allowed only to a loopback host (127.0.0.0/8, ::1, localhost); use https"))
 }
 
 pub(crate) fn is_loopback_host(host: &str) -> bool {
@@ -295,4 +314,22 @@ fn agent(tls: Option<&TlsOptions>, code: &str) -> Result<ureq::Agent, SamlError>
         .tls_config(builder.root_certs(ureq::tls::RootCerts::Specific(Arc::new(roots))).build())
         .build();
     Ok(config.into())
+}
+
+#[cfg(test)]
+mod userinfo_tests {
+    /// Only an authority holds userinfo: a relative Location whose query
+    /// carries a URL is followed, and a network-path one with userinfo is not.
+    #[test]
+    fn only_an_authority_holds_userinfo() {
+        // A Location with a scheme and too little after it ("https:") is no
+        // authority, and reading it does not panic.
+        for location in ["/login?next=https://u@h.example/", "?next=http://u:p@h.example/", "login#https://u@h.example/", "https://h.example/?next=https://u@x.example/", "https:", "https:/", "a:x\u{e9}"] {
+            assert!(super::refuse_userinfo(location, "test").is_ok(), "{location}");
+        }
+        for location in ["//u:p@h.example/", "https://u@h.example/", "HTTPS://u@h.example/", "http://localhost:80@h.example/"] {
+            let refused = super::refuse_userinfo(location, "test").expect_err(location);
+            assert!(!refused.message.contains("u:p") && !refused.message.contains("localhost:80@"), "{location}: {}", refused.message);
+        }
+    }
 }
