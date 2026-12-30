@@ -186,16 +186,18 @@ impl DecryptionKey {
 
     /// Whether a certificate's SubjectPublicKeyInfo is this key's.
     pub(crate) fn matches_certificate(&self, cert_der: &[u8]) -> bool {
-        use x509_parser::prelude::FromDer;
-        let Ok((_, cert)) = x509_parser::certificate::X509Certificate::from_der(cert_der) else { return false };
-        cert.public_key().raw == self.spki().as_slice() || {
+        use x509_cert::der::{Decode, Encode};
+        let Ok(cert) = x509_cert::Certificate::from_der(cert_der) else { return false };
+        let spki = cert.tbs_certificate().subject_public_key_info();
+        let bits = spki.subject_public_key.raw_bytes();
+        spki.to_der().is_ok_and(|raw| raw == self.spki()) || {
             // An RSA SPKI may differ only in encoding details; compare the key.
-            match (self, cert.public_key().parsed()) {
-                (DecryptionKey::Rsa(rsa), Ok(x509_parser::public_key::PublicKey::RSA(public))) => {
+            match self {
+                DecryptionKey::Rsa(rsa) if spki.algorithm.oid == crate::keys::RSA_ENCRYPTION => {
                     use rsa::traits::PublicKeyParts;
-                    rsa::BoxedUint::from_be_slice_vartime(public.modulus).to_be_bytes_trimmed_vartime() == rsa.n().to_be_bytes_trimmed_vartime()
+                    crate::keys::rsa_public_parts(bits).is_ok_and(|(modulus, _)| rsa::BoxedUint::from_be_slice_vartime(modulus).to_be_bytes_trimmed_vartime() == rsa.n().to_be_bytes_trimmed_vartime())
                 }
-                (DecryptionKey::Ec(ec), _) => cert.public_key().subject_public_key.data.as_ref() == ec.point().as_slice(),
+                DecryptionKey::Ec(ec) => bits == ec.point().as_slice(),
                 _ => false,
             }
         }

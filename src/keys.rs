@@ -2,15 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 use base64::Engine as _;
-use rcgen::{CertificateParams, DnType, IsCa, KeyPair as RcKeyPair, KeyUsagePurpose, ExtendedKeyUsagePurpose};
 use rsa::pkcs8::EncodePrivateKey;
 use rsa::traits::PublicKeyParts;
 use rsa::RsaPrivateKey;
 use sha2::{Digest, Sha256};
-use time::{Duration, OffsetDateTime};
-use x509_parser::certificate::X509Certificate;
-use x509_parser::prelude::FromDer;
-use x509_parser::public_key::PublicKey;
+use time::OffsetDateTime;
+use x509_cert::der::{Decode, Reader, SliceReader};
+use x509_cert::Certificate;
 
 use crate::clock::format_valid_to;
 use crate::error::{err, SamlError};
@@ -30,10 +28,7 @@ impl KeyMaterial {
     }
 
     pub fn valid_to(&self) -> String {
-        let Ok((_, cert)) = X509Certificate::from_der(&self.certificate_der) else {
-            return String::new();
-        };
-        format_valid_to(cert.validity().not_after.to_datetime())
+        not_after(&self.certificate_der).map(format_valid_to).unwrap_or_default()
     }
 
     pub fn public_key(&self) -> rsa::RsaPublicKey {
@@ -70,29 +65,18 @@ pub fn create_self_signed_key_pair(common_name: &str, days: i64, bits: usize) ->
 pub fn create_self_signed_key_pair_for(subject: &CertificateSubject, days: i64, bits: usize) -> Result<KeyMaterial, SamlError> {
     let days = if days <= 0 { 1095 } else { days };
     let bits = if bits == 0 { 3072 } else { bits };
+    // A subjectAltName URI is an IA5String (RFC 5280 section 4.2.1.6): ASCII.
+    if let Some(uri) = subject.uris.iter().find(|uri| !uri.is_ascii()) {
+        return Err(err("config", format!("{uri} cannot be a subjectAltName URI: it is not an IA5String (ASCII)")));
+    }
     let private_key = RsaPrivateKey::new(&mut rand::rng(), bits).map_err(|e| err("config", format!("the key could not be generated: {e}")))?;
-    let pkcs8 = private_key.to_pkcs8_der().map_err(|e| err("config", format!("the key could not be encoded: {e}")))?;
-    let rc_key = RcKeyPair::try_from(pkcs8.as_bytes()).map_err(|e| err("config", format!("the key could not be read for the certificate: {e}")))?;
-    let not_before = OffsetDateTime::now_utc() - Duration::seconds(60);
-    let not_after = not_before + Duration::days(days);
-    let mut params = CertificateParams::default();
-    params.not_before = not_before;
-    params.not_after = not_after;
-    params.distinguished_name = rcgen::DistinguishedName::new();
-    params.distinguished_name.push(DnType::CommonName, subject.common_name.as_str());
-    if !subject.organization.is_empty() {
-        params.distinguished_name.push(DnType::OrganizationName, subject.organization.as_str());
-    }
-    for uri in &subject.uris {
-        let name = rcgen::string::Ia5String::try_from(uri.as_str()).map_err(|e| err("config", format!("{uri} cannot be a subjectAltName URI: {e}")))?;
-        params.subject_alt_names.push(rcgen::SanType::URI(name));
-    }
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
-    let cert = params.self_signed(&rc_key).map_err(|e| err("config", format!("the certificate could not be signed: {e}")))?;
-    let der = cert.der().to_vec();
-    let certificate_pem = cert.pem();
+    // Self-signed with sha256WithRSAEncryption, valid from a minute ago for
+    // `days` days (src/certgen.rs).
+    let signer = crate::sigsign::SigningKey::Rsa(Box::new(private_key.clone()));
+    let spki = crate::certgen::signing_spki(&signer).map_err(|e| err("config", e))?;
+    let spec = crate::certgen::CertSpec { common_name: &subject.common_name, organization: &subject.organization, uris: &subject.uris, days, signing: true, tls: true };
+    let der = crate::certgen::certificate(&spki, &spec, &signer, None).map_err(|e| err("config", format!("the certificate could not be signed: {e}")))?;
+    let certificate_pem = certificate_pem(&der);
     let private_key_pem = private_key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
         .map_err(|e| err("config", format!("the key could not be encoded: {e}")))?
         .to_string();
@@ -116,8 +100,8 @@ pub(crate) fn signing_key_matches_certificate(key: &crate::sigsign::SigningKey, 
     if let crate::sigsign::SigningKey::Rsa(rsa) = key {
         return public_from_cert(der).map(|public| rsa.n() == public.n() && rsa.e() == public.e()).unwrap_or(false);
     }
-    let Ok((_, cert)) = X509Certificate::from_der(der) else { return false };
-    cert.public_key().subject_public_key.data.as_ref() == key.public_bytes().as_slice()
+    let Ok(cert) = Certificate::from_der(der) else { return false };
+    cert.tbs_certificate().subject_public_key_info().subject_public_key.raw_bytes() == key.public_bytes().as_slice()
 }
 
 pub(crate) fn load_certificate_der(pem_text: &str) -> Result<Vec<u8>, SamlError> {
@@ -163,15 +147,49 @@ pub(crate) fn pem_body(pem_text: &str) -> String {
 }
 
 pub(crate) fn public_from_cert(der: &[u8]) -> Result<rsa::RsaPublicKey, SamlError> {
-    let (_, cert) = X509Certificate::from_der(der).map_err(|e| err("metadata", format!("a certificate cannot be read: {e}")))?;
-    let parsed = cert.public_key().parsed().map_err(|e| err("metadata", format!("a certificate cannot be read: {e}")))?;
-    match parsed {
-        PublicKey::RSA(key) => {
-            let n = rsa::BoxedUint::from_be_slice_vartime(key.modulus);
-            let e = rsa::BoxedUint::from_be_slice_vartime(key.exponent);
-            rsa::RsaPublicKey::new(n, e).map_err(|e| err("metadata", format!("a certificate cannot be read: {e}")))
-        }
-        _ => Err(err("metadata", "a certificate is not an RSA key")),
+    let cert = Certificate::from_der(der).map_err(|e| err("metadata", format!("a certificate cannot be read: {e}")))?;
+    let spki = cert.tbs_certificate().subject_public_key_info();
+    if spki.algorithm.oid != RSA_ENCRYPTION {
+        return Err(err("metadata", "a certificate is not an RSA key"));
+    }
+    let (modulus, exponent) = rsa_public_parts(spki.subject_public_key.raw_bytes()).map_err(|e| err("metadata", format!("a certificate cannot be read: {e}")))?;
+    let n = rsa::BoxedUint::from_be_slice_vartime(modulus);
+    let e = rsa::BoxedUint::from_be_slice_vartime(exponent);
+    rsa::RsaPublicKey::new(n, e).map_err(|e| err("metadata", format!("a certificate cannot be read: {e}")))
+}
+
+/// rsaEncryption (RFC 8017 appendix A.1).
+pub(crate) const RSA_ENCRYPTION: x509_cert::spki::ObjectIdentifier = x509_cert::spki::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+
+/// The modulus and public exponent of an RSAPublicKey (RFC 8017 appendix
+/// A.1.1), each as its INTEGER's bytes.
+pub(crate) fn rsa_public_parts(der: &[u8]) -> Result<(&[u8], &[u8]), x509_cert::der::Error> {
+    use x509_cert::der::asn1::IntRef;
+    let mut reader = SliceReader::new(der)?;
+    reader.sequence(|seq| {
+        let modulus = IntRef::decode(seq)?;
+        let exponent = IntRef::decode(seq)?;
+        Ok((modulus.as_bytes(), exponent.as_bytes()))
+    })
+}
+
+/// A certificate's notAfter.
+fn not_after(der: &[u8]) -> Option<OffsetDateTime> {
+    let cert = Certificate::from_der(der).ok()?;
+    let seconds = cert.tbs_certificate().validity().not_after.to_unix_duration().as_secs();
+    OffsetDateTime::from_unix_timestamp(i64::try_from(seconds).ok()?).ok()
+}
+
+/// The first value of the attribute `oid` in a name, when it is one of the
+/// string types read as text (NumericString, PrintableString, UTF8String,
+/// IA5String).
+pub(crate) fn name_attribute(name: &x509_cert::name::Name, oid: &str) -> Option<String> {
+    use x509_cert::der::{Tag, Tagged};
+    let oid = x509_cert::spki::ObjectIdentifier::new(oid).ok()?;
+    let attribute = name.iter().find(|attribute| attribute.oid == oid)?;
+    match attribute.value.tag() {
+        Tag::NumericString | Tag::PrintableString | Tag::Utf8String | Tag::Ia5String => std::str::from_utf8(attribute.value.value()).ok().map(str::to_string),
+        _ => None,
     }
 }
 
@@ -198,10 +216,7 @@ impl GeneratedKeyPair {
     }
 
     pub fn valid_to(&self) -> String {
-        let Ok((_, cert)) = X509Certificate::from_der(&self.certificate_der) else {
-            return String::new();
-        };
-        format_valid_to(cert.validity().not_after.to_datetime())
+        not_after(&self.certificate_der).map(format_valid_to).unwrap_or_default()
     }
 }
 
@@ -234,7 +249,7 @@ pub fn create_signing_key_pair(subject: &CertificateSubject, days: i64, key_type
     };
     let key = crate::sigsign::SigningKey::generate(alg).map_err(|e| err("config", format!("the key could not be generated: {e}")))?;
     let spki = crate::certgen::signing_spki(&key).map_err(|e| err("config", e))?;
-    let spec = crate::certgen::CertSpec { common_name: &subject.common_name, organization: &subject.organization, uris: &subject.uris, days, signing: true };
+    let spec = crate::certgen::CertSpec { common_name: &subject.common_name, organization: &subject.organization, uris: &subject.uris, days, signing: true, tls: false };
     let der = crate::certgen::certificate(&spki, &spec, &key, None).map_err(|e| err("config", format!("the certificate could not be signed: {e}")))?;
     Ok(GeneratedKeyPair { private_key_pem: key.to_pkcs8_pem(), certificate_pem: certificate_pem(&der), certificate_der: der })
 }
@@ -249,13 +264,13 @@ pub fn create_encryption_key_pair(subject: &CertificateSubject, days: i64, level
         return Err(err("config", "the issuing certificate is not for the issuing key"));
     }
     let (issuer_cn, issuer_o) = {
-        let (_, cert) = X509Certificate::from_der(&issuer_der).map_err(|e| err("config", format!("the issuing certificate cannot be read: {e}")))?;
-        let cn = cert.subject().iter_common_name().next().and_then(|a| a.as_str().ok()).unwrap_or("").to_string();
-        let o = cert.subject().iter_organization().next().and_then(|a| a.as_str().ok()).unwrap_or("").to_string();
+        let cert = Certificate::from_der(&issuer_der).map_err(|e| err("config", format!("the issuing certificate cannot be read: {e}")))?;
+        let cn = name_attribute(cert.tbs_certificate().subject(), "2.5.4.3").unwrap_or_default();
+        let o = name_attribute(cert.tbs_certificate().subject(), "2.5.4.10").unwrap_or_default();
         (cn, o)
     };
     let key = crate::encryption::DecryptionKey::generate_mlkem(level).map_err(|e| err("config", e))?;
-    let spec = crate::certgen::CertSpec { common_name: &subject.common_name, organization: &subject.organization, uris: &subject.uris, days, signing: false };
+    let spec = crate::certgen::CertSpec { common_name: &subject.common_name, organization: &subject.organization, uris: &subject.uris, days, signing: false, tls: false };
     let der = crate::certgen::certificate(&key.spki(), &spec, &issuer, Some((&issuer_cn, &issuer_o))).map_err(|e| err("config", format!("the certificate could not be signed: {e}")))?;
     Ok(GeneratedKeyPair { private_key_pem: key.to_pkcs8_pem(), certificate_pem: certificate_pem(&der), certificate_der: der })
 }
