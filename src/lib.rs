@@ -28,6 +28,7 @@ mod session;
 mod tlsprovider;
 mod sigalg;
 mod sigsign;
+pub mod token_cache;
 mod xml;
 mod xmlprovider;
 mod xmlsigalg;

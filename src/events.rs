@@ -143,7 +143,8 @@ pub fn subject_of(sub_id: &Value, issuer: &str) -> std::collections::HashMap<Str
     }
     let one = simple_subject(sub_id, issuer);
     let mut out = std::collections::HashMap::new();
-    if let Some(sub) = one.get("sub").filter(|s| !s.is_empty()) {
+    // A bare opaque subject is the person's sub.
+    if let Some(sub) = one.get("sub").filter(|s| !s.is_empty()).or_else(|| one.get("opaque").filter(|s| !s.is_empty())) {
         out.insert("person".to_string(), sub.clone());
     }
     if let Some(email) = one.get("email").filter(|s| !s.is_empty()) {

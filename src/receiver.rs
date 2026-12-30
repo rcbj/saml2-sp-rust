@@ -32,7 +32,7 @@ impl Logger for PrintLogger {
 }
 
 /// One event inside a Security Event Token.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SignalEvent {
     pub event_type: String,
     pub payload: Map<String, Value>,
@@ -42,6 +42,24 @@ pub struct SignalEvent {
     pub ended: bool,
     pub iat: Option<f64>,
     pub txn: Option<String>,
+}
+
+/// Prints the event without the local session ids it ended, or the
+/// subject's values: only their count and kinds.
+impl std::fmt::Debug for SignalEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut kinds: Vec<&str> = self.subject.keys().map(String::as_str).collect();
+        kinds.sort_unstable();
+        f.debug_struct("SignalEvent")
+            .field("event_type", &self.event_type)
+            .field("jti", &self.jti)
+            .field("subject", &format_args!("[redacted: {}]", kinds.join(", ")))
+            .field("sessions", &format_args!("[{} redacted]", self.sessions.len()))
+            .field("ended", &self.ended)
+            .field("iat", &self.iat)
+            .field("txn", &self.txn)
+            .finish_non_exhaustive()
+    }
 }
 
 type Handler = Arc<dyn Fn(&SignalEvent) -> Result<(), SamlError> + Send + Sync>;
@@ -161,8 +179,36 @@ struct State {
 
 struct Sched {
     running: bool,
+    /// Bumped by every scheduled iteration and by `stop`: a scheduled
+    /// iteration runs only in the generation it was scheduled in.
     generation: u64,
+    /// Counts the starts and stops. A poll remembers the one it began in and
+    /// reports a stream state to the PEP only under this lock, only while
+    /// running and only if it is still the current one, so a poll that
+    /// finishes after `stop` (or after a stop and a new start) never
+    /// overwrites the `down` that `stop` reported.
+    epoch: u64,
     inflight: Option<Arc<Flight>>,
+}
+
+/// For a test: a poll held until `stop` (see `SignalsReceiver::hold_next_poll`).
+#[cfg(test)]
+pub(crate) struct PollHold {
+    /// How many starts and stops the held poll waits for.
+    epochs: u64,
+    held: Mutex<bool>,
+    wake: Condvar,
+}
+
+#[cfg(test)]
+impl PollHold {
+    /// Waits until the held poll has reached the hold.
+    pub(crate) fn wait_until_held(&self) {
+        let mut held = self.held.lock().expect("hold");
+        while !*held {
+            held = self.wake.wait(held).expect("hold");
+        }
+    }
 }
 
 struct Inner {
@@ -196,6 +242,17 @@ struct Inner {
     /// Held for the whole of `start`, so concurrent starts make one stream.
     starting: Mutex<()>,
     gate: Gate,
+    /// For a test: woken when `Sched::epoch` changes.
+    #[cfg(test)]
+    epoch_changed: Condvar,
+    /// For a test: holds the next poll, after the transmitter answered and
+    /// before it is reported, until `stop` has been called.
+    #[cfg(test)]
+    poll_hold: Mutex<Option<Arc<PollHold>>>,
+    /// For a test: how many iterations scheduled the next poll from a
+    /// generation that was no longer the current one.
+    #[cfg(test)]
+    stale_schedules: std::sync::atomic::AtomicUsize,
 }
 
 /// Polls one RFC 8936 stream of CAEP and RISC events.
@@ -279,9 +336,15 @@ impl SignalsReceiver {
                     errs: Map::new(),
                     handlers,
                 }),
-                sched: Mutex::new(Sched { running: false, generation: 0, inflight: None }),
+                sched: Mutex::new(Sched { running: false, generation: 0, epoch: 0, inflight: None }),
                 starting: Mutex::new(()),
                 gate: Gate::new(),
+                #[cfg(test)]
+                epoch_changed: Condvar::new(),
+                #[cfg(test)]
+                poll_hold: Mutex::new(None),
+                #[cfg(test)]
+                stale_schedules: std::sync::atomic::AtomicUsize::new(0),
             }),
         })
     }
@@ -327,8 +390,17 @@ impl SignalsReceiver {
     /// queue its Add first, and the transmitter would hear Add then Remove and
     /// stop sending events about a person who is signed in.
     fn forget(&self, local_id: &str) {
+        self.forget_with(local_id, None);
+    }
+
+    // `marker`: take the session only while it still carries it.
+    fn forget_with(&self, local_id: &str, marker: Option<&str>) {
         let mut calls = self.inner.subject_calls.lock().expect("subject calls");
-        let Some(record) = self.inner.index.take(local_id) else { return };
+        let taken = match marker {
+            Some(marker) => self.inner.index.take_if_marker(local_id, marker),
+            None => self.inner.index.take(local_id),
+        };
+        let Some(record) = taken else { return };
         if !self.inner.add_subjects {
             return;
         }
@@ -448,14 +520,18 @@ impl SignalsReceiver {
         if endpoint.is_empty() {
             return Err(err("ssf", "the stream has no poll endpoint_url"));
         }
-        {
+        let generation = {
             let mut sched = self.inner.sched.lock().expect("sched");
             if sched.running {
                 return Ok(());
             }
             self.inner.state.lock().expect("state").stream = stream.clone();
             sched.running = true;
-        }
+            sched.epoch += 1;
+            #[cfg(test)]
+            self.inner.epoch_changed.notify_all();
+            sched.generation
+        };
         // A transmitter narrows a stream that names subjects to those subjects
         // (iya-sts, #2234; SSF 1.0 8.1.3), and `pep-policies-changed` is about
         // the application the PEP is embedded in: a complex subject whose
@@ -475,41 +551,118 @@ impl SignalsReceiver {
         let delivered = stream.get("events_delivered").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
         let stream_id = string_of(stream.get("stream_id").unwrap_or(&Value::Null));
         self.inner.log.info(&format!("ssf: polling stream {stream_id} at {endpoint}, delivering {delivered} event type(s)"));
-        self.iteration();
+        self.iteration(generation);
         Ok(())
     }
 
     /// Cancels the next poll and waits until a poll already running has finished.
+    ///
+    /// The PEP is told `down` here, and nothing after this reports anything
+    /// else: a poll still in flight (a scheduled one, or one an application
+    /// started with `poll_once`) reports a stream state only under the same
+    /// lock, only while running and only in the start it began in.
     pub fn stop(&self) {
         {
             let mut sched = self.inner.sched.lock().expect("sched");
+            if sched.running {
+                sched.epoch += 1;
+            }
             sched.running = false;
             sched.generation += 1;
+            // A stopped receiver hears nothing: the PEP polls its own
+            // policies. Reported under the lock a poll reports under, so no
+            // poll can report between the lines above and this one.
+            #[cfg(feature = "pep")]
+            if let Some(pep) = &self.inner.pep {
+                pep.set_event_stream(crate::pep::EventStream::Down);
+            }
+            #[cfg(test)]
+            self.inner.epoch_changed.notify_all();
         }
         self.inner.gate.wait();
-        // A stopped receiver hears nothing: the PEP polls its own policies.
-        #[cfg(feature = "pep")]
-        if let Some(pep) = &self.inner.pep {
-            pep.set_event_stream(crate::pep::EventStream::Down);
+    }
+
+    /// For a test: the next poll is held, once the transmitter has answered
+    /// and before it is reported, until `stop` has been called.
+    #[cfg(test)]
+    pub(crate) fn hold_next_poll(&self) -> Arc<PollHold> {
+        self.hold_next_poll_across(1)
+    }
+
+    /// For a test: as `hold_next_poll`, but the poll is held until
+    /// `epochs` starts and stops have happened (2: a stop and a new start).
+    #[cfg(test)]
+    pub(crate) fn hold_next_poll_across(&self, epochs: u64) -> Arc<PollHold> {
+        let hold = Arc::new(PollHold { epochs, held: Mutex::new(false), wake: Condvar::new() });
+        *self.inner.poll_hold.lock().expect("hold") = Some(Arc::clone(&hold));
+        hold
+    }
+
+    /// For a test: the count of starts and stops so far.
+    #[cfg(test)]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.inner.sched.lock().expect("sched").epoch
+    }
+
+    /// For a test: waits until the count of starts and stops is `epoch`.
+    #[cfg(test)]
+    pub(crate) fn wait_for_epoch(&self, epoch: u64) {
+        let mut sched = self.inner.sched.lock().expect("sched");
+        while sched.epoch < epoch {
+            sched = self.inner.epoch_changed.wait(sched).expect("sched");
+        }
+    }
+
+    /// For a test: how many iterations scheduled a poll from a generation
+    /// that was no longer the current one.
+    #[cfg(test)]
+    pub(crate) fn stale_schedules(&self) -> usize {
+        self.inner.stale_schedules.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// For a test: waits, if `hold_next_poll` asked for it, until the start
+    /// the poll began in (`epoch`) has ended (and, with
+    /// `hold_next_poll_across`, the starts and stops after it).
+    #[cfg(test)]
+    fn hold_until_stop(&self, epoch: u64) {
+        let Some(hold) = self.inner.poll_hold.lock().expect("hold").take() else {
+            return;
+        };
+        *hold.held.lock().expect("hold") = true;
+        hold.wake.notify_all();
+        let mut sched = self.inner.sched.lock().expect("sched");
+        while sched.epoch < epoch + hold.epochs {
+            sched = self.inner.epoch_changed.wait(sched).expect("sched");
         }
     }
 
     /// The PEP's view of the stream follows the polls: `down` while they
     /// fail (it polls its own policies instead), and what the stream carries
-    /// again once one succeeds.
+    /// again once one succeeds. Reported under the lock `stop` reports
+    /// `down` under, and only while the receiver is running in the start the
+    /// poll began in (`epoch`), so a poll that finishes after `stop` reports
+    /// nothing.
     #[cfg(feature = "pep")]
-    fn report_pep_stream(&self, ok: bool) {
+    fn report_pep_stream(&self, ok: bool, epoch: u64) {
         let Some(pep) = &self.inner.pep else { return };
+        let sched = self.inner.sched.lock().expect("sched");
+        if !sched.running || sched.epoch != epoch {
+            return;
+        }
         let state = if ok { *self.inner.pep_stream.lock().expect("pep stream") } else { Some(crate::pep::EventStream::Down) };
         if let Some(state) = state {
             pep.set_event_stream(state);
         }
     }
 
-    fn iteration(&self) {
+    /// One scheduled poll, then the next one scheduled. `generation` is the
+    /// one this iteration was scheduled in: checked under the same lock as
+    /// the gate is entered, so an iteration a stop (or a stop and a new
+    /// start) overtook never polls.
+    fn iteration(&self, generation: u64) {
         {
             let sched = self.inner.sched.lock().expect("sched");
-            if !sched.running {
+            if !sched.running || sched.generation != generation {
                 return;
             }
             self.inner.gate.add();
@@ -523,11 +676,18 @@ impl SignalsReceiver {
             Ok(true) => delay = Duration::ZERO,
             Ok(false) => {}
         }
-        let generation = {
+        // Checked again after the poll: a stop (and a new start, which does
+        // not wait for the stop) may have come while it ran, and only the
+        // iteration of the current generation schedules the next one.
+        let next = {
             let mut sched = self.inner.sched.lock().expect("sched");
-            if !sched.running {
+            if !sched.running || sched.generation != generation {
                 self.inner.gate.done();
                 return;
+            }
+            #[cfg(test)]
+            if sched.generation != generation {
+                self.inner.stale_schedules.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             sched.generation += 1;
             sched.generation
@@ -537,27 +697,21 @@ impl SignalsReceiver {
             if !delay.is_zero() {
                 thread::sleep(delay);
             }
-            let go = {
-                let sched = again.inner.sched.lock().expect("sched");
-                sched.running && sched.generation == generation
-            };
-            if go {
-                again.iteration();
-            }
+            again.iteration(next);
         });
         self.inner.gate.done();
     }
 
     /// Fetches one batch. Concurrent callers share that single request.
     pub fn poll_once(&self) -> Result<bool, SamlError> {
-        let existing = {
+        let (existing, epoch) = {
             let mut sched = self.inner.sched.lock().expect("sched");
             if let Some(current) = &sched.inflight {
-                Some(current.clone())
+                (Some(current.clone()), sched.epoch)
             } else {
                 let flight = Arc::new(Flight { result: Mutex::new(None), cv: Condvar::new() });
                 sched.inflight = Some(flight.clone());
-                None
+                (None, sched.epoch)
             }
         };
         if let Some(current) = existing {
@@ -568,8 +722,12 @@ impl SignalsReceiver {
             return slot.clone().unwrap();
         }
         let result = self.poll_now();
+        #[cfg(test)]
+        self.hold_until_stop(epoch);
         #[cfg(feature = "pep")]
-        self.report_pep_stream(result.is_ok());
+        self.report_pep_stream(result.is_ok(), epoch);
+        #[cfg(not(any(test, feature = "pep")))]
+        let _ = epoch;
         let flight = self.inner.sched.lock().expect("sched").inflight.clone();
         if let Some(flight) = flight {
             let mut slot = flight.result.lock().expect("flight");
@@ -684,9 +842,9 @@ impl SignalsReceiver {
                 body.get("subject").cloned().unwrap_or(Value::Null)
             };
             let subject = subject_of(&subject_source, &issuer);
-            let sessions = self.sessions_for(&event_type, &subject);
-            let mut ends = self.inner.end_on.get(&event_type).copied().unwrap_or(false) && !sessions.is_empty();
             let iat = payload.get("iat").and_then(|v| v.as_f64());
+            let sessions = self.signed_in_by(self.sessions_for(&event_type, &subject), iat);
+            let mut ends = self.inner.end_on.get(&event_type).copied().unwrap_or(false) && !sessions.is_empty();
             let txn = payload.get("txn").and_then(|v| v.as_str()).map(str::to_string);
             let mut signal = SignalEvent {
                 event_type: event_type.clone(),
@@ -699,14 +857,20 @@ impl SignalsReceiver {
                 txn,
             };
             if ends {
+                let before: Vec<_> = sessions.iter().map(|local_id| self.inner.index.marker(local_id)).collect();
                 if let Err(error) = (self.inner.on_end)(&sessions, &signal) {
                     self.inner.log.error(&format!("ssf: onEndSessions threw for {event_type} (SET {jti} is still acknowledged): {error}"));
                     ends = false;
                     signal.ended = false;
                 }
                 if ends {
-                    for local_id in &sessions {
-                        self.forget(local_id);
+                    // A sign-in tracked again while the callback ran is a
+                    // new one, and stays followed: each is taken only while
+                    // it still carries the marker read before.
+                    for (local_id, marker) in sessions.iter().zip(&before) {
+                        if let Some(marker) = marker {
+                            self.forget_with(local_id, Some(marker));
+                        }
                     }
                 }
             }
@@ -731,11 +895,15 @@ impl SignalsReceiver {
         if event_type == event("verification") || event_type == event("stream_updated") {
             return Vec::new();
         }
+        let mut by_session = Vec::new();
         if let Some(idp_session) = subject.get("idp_session").filter(|s| !s.is_empty()) {
             let found = self.inner.index.by_idp_session(idp_session);
-            if !found.is_empty() || event_type == event("session_revoked") {
+            // Only CAEP session-revoked is about one session; every other
+            // event naming `{user, session}` is about the whole account.
+            if event_type == event("session_revoked") {
                 return found;
             }
+            by_session = found;
         }
         if let Some(person) = subject.get("person").filter(|s| !s.is_empty()) {
             return self.inner.index.by_person(person);
@@ -743,8 +911,34 @@ impl SignalsReceiver {
         if let Some(email) = subject.get("email").filter(|s| !s.is_empty()) {
             return self.inner.index.by_email(email);
         }
-        Vec::new()
+        // An account-wide event that names only a session: every session of
+        // the people who own a session there, and that session's alone when
+        // nobody does.
+        let mut owners: Vec<String> = by_session.iter().filter_map(|local_id| self.inner.index.get(local_id)).map(|record| record.person).filter(|person| !person.is_empty()).collect();
+        owners.sort();
+        owners.dedup();
+        if owners.is_empty() {
+            return by_session;
+        }
+        let mut out: Vec<String> = owners.iter().flat_map(|person| self.inner.index.by_person(person)).collect();
+        for local_id in by_session {
+            if !out.contains(&local_id) {
+                out.push(local_id);
+            }
+        }
+        out
     }
+
+    /// A SET ends only sessions signed in at or before the earlier of its
+    /// `iat` and its arrival plus a minute; a session whose sign-in time is
+    /// unknown counts as covered.
+    fn signed_in_by(&self, sessions: Vec<String>, iat: Option<f64>) -> Vec<String> {
+        let arrival = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let iat_ms = iat.filter(|at| at.is_finite() && *at > 0.0 && *at < (u64::MAX / 1000) as f64).map(|at| (at * 1000.0) as u64).unwrap_or(arrival);
+        let cutoff = iat_ms.min(arrival).saturating_add(60_000);
+        sessions.into_iter().filter(|local_id| self.inner.index.created_at_ms(local_id).map_or(true, |at| at <= cutoff)).collect()
+    }
+
 
     /// Asks the transmitter to deliver a verification event.
     pub fn verify(&self, state_value: &str) -> Result<(), SamlError> {
