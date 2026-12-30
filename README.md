@@ -153,6 +153,10 @@ The demo itself needs none of these at run time.
 - **Client-credential tokens.** In product mode (RFC 9700) a client's token subject is `urn:sts:client:<client_id>` rather than the bare client_id. iya-sts accounts for this when it finds a stream's owner, and nothing in the demo depends on it.
 - **The truststore.** An outside or self-signed certificate is trusted only through an anchor in the process-wide client-certificate truststore and a copy stored on one entry (iya-sts #1061). That trust reaches every realm on the port. The realm-issued certificate needs neither, which is why the install script stopped adding them.
 
+## Building
+
+HTTP is ureq 3 on rustls with the aws-lc-rs provider, preferring the hybrid post-quantum key exchange X25519MLKEM768 (X25519 is still offered). The trust store is the operating system's (read with rustls-native-certs), plus `idpCa`. Building aws-lc-rs needs **cmake and a C compiler** (and NASM on Windows); the Dockerfile installs cmake, and the Rust image carries gcc. The library names this provider on every TLS configuration it builds (`src/tlsprovider.rs`), so an application that links another rustls provider, or installs a different process default, does not change it.
+
 ## Tests
 
 ```bash

@@ -25,6 +25,7 @@ mod receiver;
 mod replay;
 mod response;
 mod session;
+mod tlsprovider;
 mod sigalg;
 mod sigsign;
 mod xml;
