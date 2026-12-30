@@ -270,8 +270,7 @@ fn mlkem_decaps(level: u16, seed: &[u8; 64], ct: &[u8]) -> Option<Vec<u8>> {
 /// A ConcatKDFParams bit string: ASCII hex digits only, a whole number of
 /// octets, the first the padding count (which must be 0).
 fn hex_bits(text: &str) -> Option<Vec<u8>> {
-    // Checked before slicing: a multi-octet character would split mid-char,
-    // and from_str_radix alone would take a sign ("+0").
+    // A bit string is ASCII hex digits only, a whole number of octets.
     if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }

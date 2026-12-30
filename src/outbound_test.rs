@@ -403,13 +403,17 @@ fn concat_kdf_bit_strings_are_read_as_ascii_hex_digits_only() {
     let vector: Value = serde_json::from_str(&text).unwrap();
     let key = DecryptionKey::from_pem(vector["recipient_private_key_pem"].as_str().unwrap()).unwrap();
     let xml = vector["encrypted_xml"].as_str().unwrap();
-    let at = xml.find("AlgorithmID=\"").unwrap() + "AlgorithmID=\"".len();
-    let end = at + xml[at..].find('"').unwrap();
-    for value in ["a\u{e9}0", "+0", "0g"] {
-        let altered = format!("{}{}{}", &xml[..at], value, &xml[end..]);
-        let e = decrypt_element(&parse_tree(&altered, "t").unwrap(), &[key.clone()], false).unwrap_err();
-        assert_eq!(e.code, "decryption", "{value}: {e}");
-        assert!(e.message.contains("AlgorithmID is not a whole-octet hex bit string"), "{value}: {e}");
+    for name in ["AlgorithmID", "PartyUInfo", "PartyVInfo"] {
+        let at = xml.find(&format!("{name}=\"")).unwrap() + name.len() + 2;
+        let end = at + xml[at..].find('"').unwrap();
+        // A character that is not an ASCII hex digit, a sign, an odd length,
+        // and a padding count that is not 0.
+        for value in ["a\u{e9}0", "+0", "0g", "000", "01"] {
+            let altered = format!("{}{}{}", &xml[..at], value, &xml[end..]);
+            let e = decrypt_element(&parse_tree(&altered, "t").unwrap(), &[key.clone()], false).unwrap_err();
+            assert_eq!(e.code, "decryption", "{name}={value}: {e}");
+            assert!(e.message.contains(&format!("{name} is not a whole-octet hex bit string")), "{name}={value}: {e}");
+        }
     }
 }
 
