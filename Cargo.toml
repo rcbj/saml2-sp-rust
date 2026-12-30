@@ -34,7 +34,6 @@ hmac = "0.13"
 k256 = { version = "0.14", features = ["ecdsa", "getrandom"] }
 libc = "0.2"
 ml-dsa = "0.1.3"
-native-tls = "0.2"
 p256 = { version = "0.14", features = ["ecdsa", "ecdh", "getrandom"] }
 p384 = { version = "0.14", features = ["ecdsa", "ecdh", "getrandom"] }
 p521 = { version = "0.14", features = ["ecdsa", "ecdh", "getrandom"] }
@@ -49,13 +48,13 @@ signature = "3"
 slh-dsa = "0.2.0"
 time = "0.3"
 ua-cryptography-xml-c14n = "0.1"
-# No TLS feature: src/http.rs wraps its own native-tls connector (the
-# platform's roots plus idpCa, TLS 1.2 at least, the client certificate),
-# which ureq 3's native-tls support cannot express. That wrapper uses ureq's
-# `unversioned` transport API, so a ureq minor release may need it adjusted
-# (checked against 3.6: its TransportAdapter now keeps a write failure and
-# the remaining deadline, which the wrapper inherits unchanged).
-ureq = { version = "3.6", default-features = false }
+# HTTP on rustls with aws-lc-rs, named on every configuration
+# (src/tlsprovider.rs): the operating system's roots (rustls-native-certs)
+# plus idpCa, and the client certificate (src/http.rs). Building aws-lc-rs
+# needs cmake and a C compiler.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
 url = "2"
 # The standard XML Signature and XML Encryption library (BSD-2-Clause), on
 # its RustCrypto provider: src/xmlprovider.rs routes every row of the
