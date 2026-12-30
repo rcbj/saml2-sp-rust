@@ -28,6 +28,29 @@ docker run --rm --user "$(id -u):$(id -g)" \
   saml2-sp metadata --config demo/saml.json
 ```
 
+## URLs
+
+Every URL this library reads, compares or dials (an issuer, a metadata or endpoint URL, a redirect or callback URL) must be an absolute `http://` or `https://` URL with a host. Since 0.3.0 (0.5.0 for oidc-caep-risc) the library parses URLs itself, and it refuses some forms that it used to accept:
+
+- **A host with non-ASCII characters (IDNA).** Give an internationalised domain name in its A-label (punycode) form: `https://xn--bcher-kva.example/`, not `https://bücher.example/`.
+- **A host ending in a dot**, such as `https://example.com./` or `http://localhost./`.
+- **An IPv4 address in shorthand, hex or octal**, such as `http://127.1/`, `http://2130706433/`, `http://0x7f.0.0.1/` or `http://0177.0.0.1/`. Write it as four decimal parts, `http://127.0.0.1/`.
+- **Userinfo**, such as `https://user:pass@host/`.
+- **Whitespace, control characters or a backslash** anywhere in the URL.
+
+Every other URL is read as before. An IPv6 literal (`http://[::1]:8080/`) is accepted.
+
+## Certificates
+
+Every certificate this library reads must be strict DER (X.509 as RFC 5280 profiles it). Since 0.3.0 the library refuses certificates in these forms, which it used to accept:
+
+- **A serial number longer than 20 octets** (not counting a leading sign octet), or one with a redundant leading zero octet.
+- **Data after the end of the certificate.**
+- **A date before 1970.**
+- **A UTCTime without seconds, or with a time-zone offset** in place of `Z`.
+- **A GeneralizedTime with fractional seconds.**
+- **A BOOLEAN encoded as `0x01`**, such as an extension's `critical` flag; DER requires `0xFF`.
+
 ## Signature and encryption algorithms
 
 What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).

@@ -91,6 +91,8 @@ rcgen = "0.14"
 x509-parser = "0.18"
 # The differential test of src/http_url.rs, which stands where url stood.
 url = "2"
+# Its cross-check against http::Uri, what ureq 3 parses a URL into.
+http = "1"
 
 [[bin]]
 name = "saml2-sp"

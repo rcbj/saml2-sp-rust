@@ -315,3 +315,19 @@ fn agent(tls: Option<&TlsOptions>, code: &str) -> Result<ureq::Agent, SamlError>
         .build();
     Ok(config.into())
 }
+
+#[cfg(test)]
+mod userinfo_tests {
+    /// Only an authority holds userinfo: a relative Location whose query
+    /// carries a URL is followed, and a network-path one with userinfo is not.
+    #[test]
+    fn only_an_authority_holds_userinfo() {
+        for location in ["/login?next=https://u@h.example/", "?next=http://u:p@h.example/", "login#https://u@h.example/", "https://h.example/?next=https://u@x.example/"] {
+            assert!(super::refuse_userinfo(location, "test").is_ok(), "{location}");
+        }
+        for location in ["//u:p@h.example/", "https://u@h.example/", "HTTPS://u@h.example/", "http://localhost:80@h.example/"] {
+            let refused = super::refuse_userinfo(location, "test").expect_err(location);
+            assert!(!refused.message.contains("u:p") && !refused.message.contains("localhost:80@"), "{location}: {}", refused.message);
+        }
+    }
+}
