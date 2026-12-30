@@ -126,6 +126,12 @@ impl MemorySessionIndex {
         self.sealed.created_at_ms(local_id)
     }
 
+    /// What `local_id`'s tracking is now: its sign-in time and the marker
+    /// of its last write. Unchanged across a callback, nobody re-tracked it.
+    pub fn stamp(&self, local_id: &str) -> (Option<u64>, Option<String>) {
+        (self.sealed.created_at_ms(local_id), self.sealed.marker(local_id))
+    }
+
     pub fn by_person(&self, person: &str) -> Vec<String> {
         self.find("person", person)
     }

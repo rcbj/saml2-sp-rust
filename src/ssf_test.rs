@@ -717,6 +717,45 @@ fn a_late_set_ends_only_sessions_signed_in_by_its_iat_plus_a_minute() {
 }
 
 #[test]
+fn a_sign_in_tracked_again_while_the_callback_runs_stays_followed() {
+    let stub = start_transmitter(false);
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let slot: Arc<Mutex<Option<SignalsReceiver>>> = Arc::new(Mutex::new(None));
+    let (ended_cb, slot_cb) = (ended.clone(), slot.clone());
+    let rx = receiver(&stub.url, Arc::new(move |ids, _| {
+        let first = ended_cb.lock().unwrap().is_empty();
+        ended_cb.lock().unwrap().extend(ids.iter().cloned());
+        if first {
+            if let Some(rx) = slot_cb.lock().unwrap().as_ref() {
+                rx.track("Z-1", &login_of("zed", "IDP-Z1"), None);
+            }
+        }
+        Ok(())
+    }), None, None);
+    rx.start().unwrap();
+    rx.stop();
+    *slot.lock().unwrap() = Some(rx.clone());
+    rx.track("Z-1", &login_of("zed", "IDP-Z1"), None);
+    rx.track("Z-2", &login_of("zed", "IDP-Z2"), None);
+    let subject = json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:zed"});
+    stub.put_set(event("account_disabled"), subject.clone(), Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    ended.lock().unwrap().clear();
+    stub.put_set(event("account_disabled"), subject, Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["Z-1".to_string()], "the re-tracked sign-in is still followed; the other was forgotten");
+    slot.lock().unwrap().take();
+}
+
+#[test]
+fn a_signal_event_never_prints_the_sessions_it_ended() {
+    let event = SignalEvent { event_type: "e".into(), payload: Map::new(), subject: HashMap::from([("person".to_string(), "secret-sub".to_string())]), jti: "j1".into(), sessions: vec!["local-session-1".into()], ended: true, iat: None, txn: None };
+    let printed = format!("{event:?}");
+    assert!(!printed.contains("local-session-1") && !printed.contains("secret-sub"), "{printed}");
+    assert!(printed.contains("1 redacted") && printed.contains("person"), "{printed}");
+}
+
+#[test]
 fn an_account_wide_event_naming_a_session_ends_every_session_of_the_person() {
     let stub = start_transmitter(false);
     let ended = Arc::new(Mutex::new(Vec::<String>::new()));

@@ -32,7 +32,7 @@ impl Logger for PrintLogger {
 }
 
 /// One event inside a Security Event Token.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SignalEvent {
     pub event_type: String,
     pub payload: Map<String, Value>,
@@ -42,6 +42,24 @@ pub struct SignalEvent {
     pub ended: bool,
     pub iat: Option<f64>,
     pub txn: Option<String>,
+}
+
+/// Prints the event without the local session ids it ended, or the
+/// subject's values: only their count and kinds.
+impl std::fmt::Debug for SignalEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut kinds: Vec<&str> = self.subject.keys().map(String::as_str).collect();
+        kinds.sort_unstable();
+        f.debug_struct("SignalEvent")
+            .field("event_type", &self.event_type)
+            .field("jti", &self.jti)
+            .field("subject", &format_args!("[redacted: {}]", kinds.join(", ")))
+            .field("sessions", &format_args!("[{} redacted]", self.sessions.len()))
+            .field("ended", &self.ended)
+            .field("iat", &self.iat)
+            .field("txn", &self.txn)
+            .finish_non_exhaustive()
+    }
 }
 
 type Handler = Arc<dyn Fn(&SignalEvent) -> Result<(), SamlError> + Send + Sync>;
@@ -699,14 +717,19 @@ impl SignalsReceiver {
                 txn,
             };
             if ends {
+                let before: Vec<_> = sessions.iter().map(|local_id| self.inner.index.stamp(local_id)).collect();
                 if let Err(error) = (self.inner.on_end)(&sessions, &signal) {
                     self.inner.log.error(&format!("ssf: onEndSessions threw for {event_type} (SET {jti} is still acknowledged): {error}"));
                     ends = false;
                     signal.ended = false;
                 }
                 if ends {
-                    for local_id in &sessions {
-                        self.forget(local_id);
+                    // A sign-in tracked again while the callback ran is a
+                    // new one, and stays followed.
+                    for (local_id, stamp) in sessions.iter().zip(&before) {
+                        if self.inner.index.stamp(local_id) == *stamp {
+                            self.forget(local_id);
+                        }
                     }
                 }
             }
