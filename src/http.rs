@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-use std::fmt;
-use std::io::{self, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::io::{self, Read};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use ureq::unversioned::resolver::DefaultResolver;
-use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, TcpConnector, Transport, TransportAdapter};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::{err, SamlError};
 
@@ -190,11 +188,11 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 ///
 /// `ca` is a PEM file that may hold a whole chain, as iya-sts publishes it at
 /// `GET /tls/server-certificate`: leaf, TLS Issuing CA, Intermediate, Root.
-/// `native_tls::Certificate::from_pem` reads only the first block, which is the
-/// leaf; OpenSSL then cannot end the path at a self-signed certificate and
-/// refuses the handshake. So each block is read and added, and the Root is
-/// among them.
-pub(crate) fn trust_anchors(ca: &str) -> Result<Vec<native_tls::Certificate>, String> {
+/// Each block is read and added, so the Root is among them; each must be a
+/// certificate rustls can take as a trust anchor.
+pub(crate) fn trust_anchors(ca: &str) -> Result<Vec<ureq::tls::Certificate<'static>>, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
     let mut out = Vec::new();
@@ -204,9 +202,9 @@ pub(crate) fn trust_anchors(ca: &str) -> Result<Vec<native_tls::Certificate>, St
             return Err("the CA certificate cannot be read: a PEM block has no END line".to_string());
         };
         let block = &rest[start..start + length + END.len()];
-        let certificate = native_tls::Certificate::from_pem(block.as_bytes())
-            .map_err(|e| format!("the CA certificate cannot be read: {e}"))?;
-        out.push(certificate);
+        let der = CertificateDer::from_pem_slice(block.as_bytes()).map_err(|e| format!("the CA certificate cannot be read: {e}"))?;
+        rustls::RootCertStore::empty().add(der.clone()).map_err(|e| format!("the CA certificate cannot be read: {e}"))?;
+        out.push(ureq::tls::Certificate::from_der(der.as_ref()).to_owned());
         rest = &rest[start + length + END.len()..];
     }
     if out.is_empty() {
@@ -215,201 +213,86 @@ pub(crate) fn trust_anchors(ca: &str) -> Result<Vec<native_tls::Certificate>, St
     Ok(out)
 }
 
+/// The operating system's trusted certificates (rustls-native-certs: the
+/// store native-tls read on every platform), loaded once per process.
+fn platform_roots() -> Arc<Vec<ureq::tls::Certificate<'static>>> {
+    static ROOTS: OnceLock<Arc<Vec<ureq::tls::Certificate<'static>>>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let found = rustls_native_certs::load_native_certs();
+            for error in &found.errors {
+                log::warn!("the operating system's trusted certificates could not all be read: {error}");
+            }
+            if found.certs.is_empty() {
+                log::warn!("the operating system's trust store holds no certificate: only idpCa is trusted");
+            }
+            Arc::new(found.certs.iter().map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned()).collect())
+        })
+        .clone()
+}
+
+/// The certificate chain (leaf first) and PKCS#8 key of a TLS client
+/// identity, or why rustls cannot present them.
+fn client_identity(cert: &str, key: &str) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+    use rustls::pki_types::pem::PemObject;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert.as_bytes()).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    if certs.is_empty() {
+        return Err("the certificate holds no CERTIFICATE block".to_string());
+    }
+    let key = match PrivateKeyDer::from_pem_slice(key.as_bytes()).map_err(|e| e.to_string())? {
+        key @ PrivateKeyDer::Pkcs8(_) => key,
+        _ => return Err("the key is not a PKCS#8 PRIVATE KEY".to_string()),
+    };
+    rustls::ClientConfig::builder_with_provider(crate::tlsprovider::provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_client_auth_cert(certs.clone(), key.clone_key())
+        .map_err(|e| e.to_string())?;
+    Ok((certs, key))
+}
+
+/// Why `cert` and `key` (PEM) cannot be this library's TLS client identity,
+/// or `None` when rustls takes them: the check the first connection would
+/// make, at configuration time.
+pub(crate) fn client_identity_problem(cert: &str, key: &str) -> Option<String> {
+    client_identity(cert, key).err()
+}
+
 /// The agent every fetch uses: a 15 s budget for the whole exchange, no
 /// redirect followed by ureq (`send` follows them), every status returned as
 /// an answer rather than an error, and no proxy (ureq 3 would otherwise read
 /// one from the environment, which ureq 2 never did).
 ///
-/// TLS is native-tls, configured exactly as it was under ureq 2: the
-/// platform's trust store, plus every certificate of `ca` as a root, TLS 1.2
-/// at least, and the client certificate when one is given; with neither a CA
-/// nor a client certificate, native-tls's defaults. ureq 3's own native-tls
-/// support cannot say that (its roots are either the platform's or a given
-/// list, and it sets no minimum version), so the connector here wraps a
-/// `native_tls::TlsConnector` built by this function.
+/// TLS is rustls (TLS 1.2 or 1.3) on this crate's provider
+/// (`tlsprovider.rs`): the operating system's trust store plus every
+/// certificate of `ca` as a root, and the client certificate when one is
+/// given.
 fn agent(tls: Option<&TlsOptions>, code: &str) -> Result<ureq::Agent, SamlError> {
-    let connector = tls_connector(tls, code)?;
+    let mut roots = platform_roots().as_ref().clone();
+    let mut builder = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(crate::tlsprovider::provider());
+    if let Some(opt) = tls {
+        if !opt.ca.is_empty() {
+            roots.extend(trust_anchors(&opt.ca).map_err(|message| err(code, message))?);
+        }
+        if !opt.cert.is_empty() && !opt.key.is_empty() {
+            let (certs, _) = client_identity(&opt.cert, &opt.key).map_err(|e| err(code, format!("the client certificate cannot be read: {e}")))?;
+            let certs: Vec<ureq::tls::Certificate<'static>> = certs.iter().map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned()).collect();
+            // KeyKind is not exported, so the PEM parser is the public door;
+            // client_identity has already required PKCS#8.
+            let key = ureq::tls::PrivateKey::from_pem(opt.key.as_bytes()).map_err(|e| err(code, format!("the client certificate cannot be read: {e}")))?.to_owned();
+            builder = builder.client_cert(Some(ureq::tls::ClientCert::new_with_certs(&certs, key)));
+        }
+    }
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .max_redirects(0)
         .http_status_as_error(false)
         .proxy(None)
         .allow_non_standard_methods(true)
+        .tls_config(builder.root_certs(ureq::tls::RootCerts::Specific(Arc::new(roots))).build())
         .build();
-    let chain = ().chain(TcpConnector::default()).chain(NativeTls { connector: Arc::new(connector) });
-    Ok(ureq::Agent::with_parts(config, chain, DefaultResolver::default()))
-}
-
-fn tls_connector(tls: Option<&TlsOptions>, code: &str) -> Result<native_tls::TlsConnector, SamlError> {
-    if let Some(opt) = tls {
-        if !opt.ca.is_empty() || (!opt.cert.is_empty() && !opt.key.is_empty()) {
-            let mut tls_builder = native_tls::TlsConnector::builder();
-            tls_builder.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
-            if !opt.ca.is_empty() {
-                for ca in trust_anchors(&opt.ca).map_err(|message| err(code, message))? {
-                    tls_builder.add_root_certificate(ca);
-                }
-            }
-            if !opt.cert.is_empty() && !opt.key.is_empty() {
-                let identity = native_tls::Identity::from_pkcs8(opt.cert.as_bytes(), opt.key.as_bytes()).map_err(|e| err(code, format!("the client certificate cannot be read: {e}")))?;
-                tls_builder.identity(identity);
-            }
-            return tls_builder.build().map_err(|e| err(code, format!("the TLS configuration cannot be used: {e}")));
-        }
-    }
-    native_tls::TlsConnector::new().map_err(|e| err(code, format!("the TLS configuration cannot be used: {e}")))
-}
-
-/// Wraps an https connection in TLS through the given native-tls connector;
-/// http passes through. Modelled on ureq 3's own `NativeTlsConnector`
-/// (MIT OR Apache-2.0), which builds its connector from ureq's `TlsConfig`
-/// instead.
-struct NativeTls {
-    connector: Arc<native_tls::TlsConnector>,
-}
-
-impl fmt::Debug for NativeTls {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NativeTls").finish()
-    }
-}
-
-impl<In: Transport> Connector<In> for NativeTls {
-    type Out = Either<In, NativeTlsTransport>;
-
-    fn connect(&self, details: &ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
-        let Some(transport) = chained else {
-            return Ok(None);
-        };
-        if !details.needs_tls() || transport.is_tls() {
-            return Ok(Some(Either::A(transport)));
-        }
-        let domain = details.uri.host().unwrap_or("").trim_start_matches('[').trim_end_matches(']').to_string();
-        let mut adapter = TransportAdapter::new(transport.boxed(), details.current_time.clone());
-        adapter.set_timeout(details.timeout);
-        let adapter = ErrorCapture::wrap(adapter);
-        let capture = adapter.capture.clone();
-        let stream = match self.connector.connect(&domain, adapter) {
-            Ok(stream) => stream,
-            Err(handshake) => {
-                // A timeout or other ureq error underneath is the better
-                // report than native-tls's generic one.
-                if let Some(error) = capture.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
-                    return Err(error);
-                }
-                let message = match handshake {
-                    native_tls::HandshakeError::Failure(e) => e.to_string(),
-                    native_tls::HandshakeError::WouldBlock(_) => "the TLS handshake did not complete".to_string(),
-                };
-                return Err(ureq::Error::Io(io::Error::other(message)));
-            }
-        };
-        let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
-        Ok(Some(Either::B(NativeTlsTransport { buffers, stream })))
-    }
-}
-
-struct NativeTlsTransport {
-    buffers: LazyBuffers,
-    stream: native_tls::TlsStream<ErrorCapture>,
-}
-
-impl fmt::Debug for NativeTlsTransport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NativeTlsTransport").finish()
-    }
-}
-
-impl Transport for NativeTlsTransport {
-    fn buffers(&mut self) -> &mut dyn Buffers {
-        &mut self.buffers
-    }
-
-    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.stream.get_mut().stream.set_timeout(timeout);
-        let output = &self.buffers.output()[..amount];
-        let written = self.stream.write_all(output);
-        self.stream.get_ref().take_captured()?;
-        written?;
-        Ok(())
-    }
-
-    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        self.stream.get_mut().stream.set_timeout(timeout);
-        let input = self.buffers.input_append_buf();
-        let amount = match self.stream.read(input) {
-            Ok(amount) => {
-                if amount == 0 {
-                    // native-tls turns some failures into an end of stream.
-                    self.stream.get_ref().take_captured()?;
-                }
-                amount
-            }
-            Err(e) => {
-                self.stream.get_ref().take_captured()?;
-                return Err(e.into());
-            }
-        };
-        self.buffers.input_appended(amount);
-        Ok(amount > 0)
-    }
-
-    fn is_open(&mut self) -> bool {
-        self.stream.get_mut().stream.get_mut().is_open()
-    }
-
-    fn is_tls(&self) -> bool {
-        true
-    }
-}
-
-/// Keeps the ureq error (a timeout above all) that an I/O failure under the
-/// TLS stream carried, which native-tls would otherwise flatten.
-struct ErrorCapture {
-    stream: TransportAdapter,
-    capture: Arc<Mutex<Option<ureq::Error>>>,
-}
-
-impl ErrorCapture {
-    fn wrap(stream: TransportAdapter) -> Self {
-        ErrorCapture { stream, capture: Arc::new(Mutex::new(None)) }
-    }
-
-    fn take_captured(&self) -> Result<(), ureq::Error> {
-        if let Some(error) = self.capture.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    fn captured(&self, e: io::Error) -> io::Error {
-        let message = e.to_string();
-        *self.capture.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ureq::Error::from(e));
-        io::Error::other(message)
-    }
-}
-
-impl Read for ErrorCapture {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.stream.read(buf) {
-            Ok(amount) => Ok(amount),
-            Err(e) => Err(self.captured(e)),
-        }
-    }
-}
-
-impl Write for ErrorCapture {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self.stream.write(buf) {
-            Ok(amount) => Ok(amount),
-            Err(e) => Err(self.captured(e)),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self.stream.flush() {
-            Ok(()) => Ok(()),
-            Err(e) => Err(self.captured(e)),
-        }
-    }
+    Ok(config.into())
 }

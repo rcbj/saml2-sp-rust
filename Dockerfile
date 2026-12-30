@@ -4,13 +4,15 @@
 # `docker build --target test` runs the suite in this image.
 # The demo image below does not run it.
 FROM rust:1 AS test
-RUN apt-get update && apt-get install -y --no-install-recommends python3 \
+# cmake and a C compiler (gcc is in the image) build aws-lc-rs, the TLS provider.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 cmake \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 RUN cargo test && cargo test --all-features
 
 FROM rust:1
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src src
