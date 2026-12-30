@@ -12,9 +12,9 @@
 //! HTTP-Redirect `SigAlg`, and the SOAP ArtifactResolve.
 
 use crate::sigalg::{self, Curve, Hash, MlDsa, SlhDsa};
-use crate::sigsign::{EcKey, SigningKey};
+use crate::sigsign::SigningKey;
 use crate::xml::{DIGEST_256, DIGEST_384, DIGEST_512};
-use crate::xmlsigalg::{self, XmlKey};
+use crate::xmlsigalg::XmlKey;
 
 pub const RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
 pub const RSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384";
@@ -138,40 +138,34 @@ pub fn digest_for(uri: &str) -> (&'static str, Hash) {
 }
 
 /// The signature value over `data` (the canonical SignedInfo, or the
-/// Redirect binding's query octets).
+/// Redirect binding's query octets), for a method `cryptotable.rs` gives to
+/// this crate; bergshamra signs every other one (`xmlprovider.rs`).
 pub fn sign(key: &SigningKey, uri: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     check_method(key, uri)?;
-    match (method(uri), key) {
-        (Some(Method::Rsa(hash)), _) => key.sign(match hash {
-            Hash::Sha256 => "RS256",
-            Hash::Sha384 => "RS384",
-            Hash::Sha512 => "RS512",
-        }, data),
-        (Some(Method::Ecdsa(hash)), SigningKey::Ec(ec)) => ec_sign(ec, hash, data),
-        (Some(Method::MlDsa(level)), _) => key.sign(match level {
-            MlDsa::L44 => "ML-DSA-44",
-            MlDsa::L65 => "ML-DSA-65",
-            MlDsa::L87 => "ML-DSA-87",
-        }, data),
-        (Some(Method::SlhDsa(set)), _) => key.sign(match set {
-            SlhDsa::Sha2_128s => "SLH-DSA-SHA2-128s",
-            SlhDsa::Shake128s => "SLH-DSA-SHAKE-128s",
-        }, data),
+    if !ours(uri) {
+        return Err(format!("{} is signed by the XML library, not here", method_name(uri)));
+    }
+    match method(uri) {
+        Some(Method::SlhDsa(SlhDsa::Shake128s)) => key.sign("SLH-DSA-SHAKE-128s", data),
         _ => Err(format!("{uri} cannot be signed with this key")),
     }
 }
 
-fn ec_sign(ec: &EcKey, hash: Hash, data: &[u8]) -> Result<Vec<u8>, String> {
-    ec.sign_hash(hash, data, false)
+/// Verify a signature over `data` with the certificate's key, for a method
+/// `cryptotable.rs` gives to this crate (`slh-dsa-shake-128s`, which iya-sts
+/// accepts and no IdP vector covers). Every other method is refused:
+/// bergshamra verifies those.
+pub fn verify(key: &XmlKey, uri: &str, data: &[u8], sig: &[u8]) -> bool {
+    if !ours(uri) {
+        return false;
+    }
+    match (method(uri), key) {
+        (Some(Method::SlhDsa(SlhDsa::Shake128s)), XmlKey::SlhDsa(SlhDsa::Shake128s, public)) => sigalg::slhdsa_verify(SlhDsa::Shake128s, public, data, sig),
+        _ => false,
+    }
 }
 
-/// Verify a signature this library made, with the certificate's key: the
-/// XML verifier's methods plus `ecdsa-sha512` and `slh-dsa-shake-128s`, which
-/// iya-sts accepts but no IdP vector covers, so the IdP-side list leaves them out.
-pub fn verify(key: &XmlKey, uri: &str, data: &[u8], sig: &[u8]) -> bool {
-    match (uri, key) {
-        (ECDSA_SHA512, XmlKey::Ec(curve, point)) => sigalg::ecdsa_verify(*curve, point, Hash::Sha512, data, sig, false),
-        (SLH_DSA_SHAKE_128S, XmlKey::SlhDsa(SlhDsa::Shake128s, public)) => sigalg::slhdsa_verify(SlhDsa::Shake128s, public, data, sig),
-        _ => xmlsigalg::verify(key, uri, data, sig),
-    }
+fn ours(uri: &str) -> bool {
+    use crate::cryptotable::{provider, Kind, Provider};
+    provider(Kind::XmlSignature, uri) == Some(Provider::Iya)
 }

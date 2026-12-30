@@ -24,7 +24,6 @@ use crate::canon::parse_tree;
 use crate::encryption::{decrypt_element, DecryptionKey, DECRYPT_FAILED};
 use crate::keys::{b64_decode, certificate_pem, create_encryption_key_pair, create_signing_key_pair, load_certificate_der, service_provider_subject, GeneratedKeyPair};
 use crate::support::{login_options, test_config};
-use crate::xmlsigalg::XmlKey;
 use crate::xmlsign::{self, SIGNING_METHODS};
 use crate::{LoginOptions, ServiceProvider};
 
@@ -216,8 +215,7 @@ fn enveloped_ok(xml: &str, cert: &[u8]) -> (bool, String) {
     }
     let value = signature.children().find(|n| n.tag_name().name() == "SignatureValue").map(text_of).unwrap();
     let signed = canonicalize(signed_info, Algorithm::Exclusive, &[], None);
-    let key = XmlKey::from_certificate(cert).unwrap();
-    (xmlsign::verify(&key, &method, &signed, &b64_decode(&value).unwrap()), method)
+    (crate::xmlprovider::verify_raw(&method, &[cert.to_vec()], &signed, &b64_decode(&value).unwrap()), method)
 }
 
 fn sp_with(pair: &GeneratedKeyPair, extra: Value) -> ServiceProvider {
@@ -279,9 +277,9 @@ fn every_offered_method_signs_the_authn_request_and_artifact_resolve() {
         let (signed, signature) = query.rsplit_once("&Signature=").unwrap();
         assert!(signed.ends_with(&format!("SigAlg={}", crate::bindings::uri_escape(uri))));
         let sig = b64_decode(&crate::bindings::uri_unescape(signature).unwrap()).unwrap();
-        let key = XmlKey::from_certificate(&pair.certificate_der).unwrap();
-        assert!(xmlsign::verify(&key, uri, signed.as_bytes(), &sig), "{short}: the Redirect signature does not verify");
-        assert!(!xmlsign::verify(&key, uri, b"SAMLRequest=other", &sig));
+        let certs = [pair.certificate_der.clone()];
+        assert!(crate::xmlprovider::verify_raw(uri, &certs, signed.as_bytes(), &sig), "{short}: the Redirect signature does not verify");
+        assert!(!crate::xmlprovider::verify_raw(uri, &certs, b"SAMLRequest=other", &sig));
         write_artifact(&format!("saml-redirect--{short}"), json!({"kind": "saml_redirect", "method": short, "sig_alg": uri, "query": query, "message_field": "SAMLRequest", "root": "AuthnRequest", "sp_certificate_pem": cert_pem, "expect": "accepted"}));
 
         // ArtifactResolve is the same enveloped signer (artifact::resolve_artifact).
@@ -435,5 +433,35 @@ fn decrypted_content_that_does_not_parse_is_the_one_error() {
     for text in ["<!DOCTYPE x [<!ENTITY e \"e\">]><saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"/>", "<saml:Assertion", "not xml"] {
         let e = crate::encryption::parse_decrypted(text, "the decrypted assertion").unwrap_err();
         assert_eq!((e.code.as_str(), e.message.as_str()), ("decryption", DECRYPT_FAILED), "{text}");
+    }
+}
+
+#[test]
+fn this_crate_refuses_every_xml_method_the_table_gives_to_the_xml_library() {
+    use crate::cryptotable::{provider, Kind, Provider};
+    let subject = service_provider_subject("saml2-sp outbound test", crate::support::SP_ENTITY);
+    let mut pairs: std::collections::HashMap<&str, GeneratedKeyPair> = std::collections::HashMap::new();
+    let mut standard = 0;
+    for (short, uri) in SIGNING_METHODS {
+        if provider(Kind::XmlSignature, uri) != Some(Provider::Standard) {
+            continue;
+        }
+        standard += 1;
+        let key_type = key_type_for(short);
+        let pair = pairs.entry(key_type).or_insert_with(|| create_signing_key_pair(&subject, 30, key_type).unwrap_or_else(|e| panic!("{key_type}: {e}")));
+        let key = crate::keys::load_signing_key(&pair.private_key_pem).unwrap();
+        let data = format!("signing input for {short}");
+        // bergshamra signs it and verifies it.
+        let sig = crate::xmlprovider::sign_raw(&key, uri, data.as_bytes()).unwrap();
+        assert!(crate::xmlprovider::verify_raw(uri, &[pair.certificate_der.clone()], data.as_bytes(), &sig), "{short}");
+        // This crate's own XML signer and verifier refuse it.
+        let cert_key = crate::xmlsigalg::XmlKey::from_certificate(&pair.certificate_der).unwrap();
+        assert!(!xmlsign::verify(&cert_key, uri, data.as_bytes(), &sig), "{short} verified here");
+        assert!(xmlsign::sign(&key, uri, data.as_bytes()).is_err(), "{short} signed here");
+    }
+    assert!(standard > 0);
+    // The identity provider's methods are all the XML library's.
+    for uri in crate::xmlsigalg::XML_METHODS {
+        assert_eq!(provider(Kind::XmlSignature, uri), Some(Provider::Standard), "{uri}");
     }
 }
