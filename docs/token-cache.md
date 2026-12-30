@@ -51,7 +51,7 @@ An application that keeps its sessions in a store several processes share can us
 - Versions are below 2^53, so they survive JSON, and they are never reused.
 - Base64url is canonical: a padded or otherwise non-canonical envelope is malformed.
 - An account-wide event that names `{user, session}` ends every session of the person. Only CAEP `session-revoked` is narrowed to the session it names. An account-wide event that names only a session ends every session of the people who own a session there, and that session alone only when nobody does.
-- A SET ends only sessions signed in at or before min(its `iat`, its arrival) plus 60 seconds, so a late SET does not end a newer sign-in. The sign-in time is kept when a session is tracked again or refreshed, and is sealed with the record; a session whose sign-in time is unknown counts as covered.
+- A SET ends only sessions signed in at or before min(its `iat`, its arrival) plus 60 seconds, so a late SET does not end a newer sign-in. The sign-in time is kept when a session is tracked again or refreshed, and is sealed with the record; a session whose sign-in time is unknown counts as covered. An `iat` that is not a finite, positive time is treated as absent (the arrival is used). A bare opaque subject is the person's `sub`.
 
 ## Wiping
 

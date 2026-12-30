@@ -770,7 +770,7 @@ impl SignalsReceiver {
     /// unknown counts as covered.
     fn signed_in_by(&self, sessions: Vec<String>, iat: Option<f64>) -> Vec<String> {
         let arrival = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-        let iat_ms = iat.filter(|at| *at > 0.0).map(|at| (at * 1000.0) as u64).unwrap_or(arrival);
+        let iat_ms = iat.filter(|at| at.is_finite() && *at > 0.0 && *at < (u64::MAX / 1000) as f64).map(|at| (at * 1000.0) as u64).unwrap_or(arrival);
         let cutoff = iat_ms.min(arrival).saturating_add(60_000);
         sessions.into_iter().filter(|local_id| self.inner.index.created_at_ms(local_id).map_or(true, |at| at <= cutoff)).collect()
     }
