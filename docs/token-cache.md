@@ -25,7 +25,7 @@ This library keeps no OAuth tokens. It keeps two kinds of state in the process. 
 
 ## Sealed entries
 
-An entry is `{"v":1,"kid","nonce","ct"}`, AES-256-GCM from RustCrypto `aes-gcm`, with a fresh 12-byte nonce per write. The additional authenticated data is `iya-token-cache/v1`, the namespace (`saml2-sp/sessions`), the hashed slot and the `kid`, each length-prefixed. An entry that is malformed or fails authentication is deleted and treated as absent. An entry whose key is not available is a miss and is kept. The index's API is unchanged. `sealed_entries()` returns the stored text, for a test that checks that nothing is held in the clear.
+An entry is `{"v":1,"kid","nonce","ct","m"}`, AES-256-GCM from RustCrypto `aes-gcm`, with a fresh 12-byte nonce per write. It also carries `m`, a sign-in marker: a digest of the entry's write-once generation, kept when the entry is touched or re-sealed and new when it is written again. It is not a secret and is never trusted for a read. The additional authenticated data is `iya-token-cache/v1`, the namespace (`saml2-sp/sessions`), the hashed slot and the `kid`, each length-prefixed. An entry that is malformed or fails authentication is deleted and treated as absent. An entry whose key is not available is a miss and is kept. The index's API is unchanged. `sealed_entries()` returns the stored text, for a test that checks that nothing is held in the clear.
 
 ## Shared Signals
 
@@ -50,7 +50,8 @@ An application that keeps its sessions in a store several processes share can us
 - At the size bound, an entry past its expiry goes first, then the oldest-written. The choice is made from plaintext, identifier-free metadata, without opening any entry. A sealed index removes an entry together with its index rows, and a live entry's index row is never dropped to make room.
 - Versions are below 2^53, so they survive JSON, and they are never reused.
 - Base64url is canonical: a padded or otherwise non-canonical envelope is malformed.
-- An account-wide event that names `{user, session}` ends every session of the person. Only CAEP `session-revoked` is narrowed to the session it names.
+- An account-wide event that names `{user, session}` ends every session of the person. Only CAEP `session-revoked` is narrowed to the session it names. An account-wide event that names only a session ends every session of the people who own a session there, and that session alone only when nobody does.
+- A SET ends only sessions signed in at or before min(its `iat`, its arrival) plus 60 seconds, so a late SET does not end a newer sign-in. The sign-in time is kept when a session is tracked again or refreshed, and is sealed with the record; a session whose sign-in time is unknown counts as covered.
 
 ## Wiping
 

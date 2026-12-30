@@ -103,12 +103,20 @@ impl Transmitter {
         let jti = new_jti();
         let mut event = Map::new();
         event.insert("event_timestamp".into(), json!(1));
-        for (k, v) in extra { event.insert(k, v); }
+        // A test sets the SET's iat with `__iat` (seconds); it is now otherwise.
+        let mut iat = json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+        for (k, v) in extra {
+            if k == "__iat" {
+                iat = v;
+            } else {
+                event.insert(k, v);
+            }
+        }
         let mut payload = Map::new();
         payload.insert("iss".into(), json!(iss));
         payload.insert("aud".into(), json!(aud));
         payload.insert("jti".into(), json!(jti));
-        payload.insert("iat".into(), json!(1));
+        payload.insert("iat".into(), iat);
         payload.insert("sub_id".into(), sub_id);
         payload.insert("events".into(), json!({ event_type: event }));
         let token = sign_jws(&Value::Object(payload), key, None);
@@ -652,6 +660,53 @@ fn each_ending_event_ends_exactly_the_persons_sessions() {
 
 /// An account-wide event that names `{user, session}` ends every session of
 /// the person; only CAEP session-revoked is narrowed to the session.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[test]
+fn an_account_wide_event_naming_only_a_session_ends_every_session_of_its_owners() {
+    let stub = start_transmitter(false);
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let rx = receiver(&stub.url, Arc::new(move |ids, _| { ended_cb.lock().unwrap().extend(ids.iter().cloned()); Ok(()) }), None, None);
+    rx.start().unwrap();
+    rx.stop();
+    rx.track("W-1", &login_of("wendy", "IDP-W1"), None);
+    rx.track("W-2", &login_of("wendy", "IDP-W2"), None);
+    rx.track("X-1", &login_of("xavier", "IDP-X1"), None);
+    stub.put_set(event("account_disabled"), json!({"format": "complex", "session": {"format": "opaque", "id": "IDP-W1"}}), Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    let mut gone = ended.lock().unwrap().clone();
+    gone.sort();
+    assert_eq!(gone, vec!["W-1".to_string(), "W-2".to_string()], "every session of the person who owns it");
+    ended.lock().unwrap().clear();
+    rx.track("X-2", &login_of("xavier", "IDP-X2"), None);
+    stub.put_set(event("session_revoked"), json!({"format": "complex", "session": {"format": "opaque", "id": "IDP-X1"}}), Map::new(), None, "", "");
+    rx.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["X-1".to_string()], "session-revoked narrows to the session");
+}
+
+#[test]
+fn a_late_set_ends_only_sessions_signed_in_by_its_iat_plus_a_minute() {
+    let stub = start_transmitter(false);
+    let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ended_cb = ended.clone();
+    let rx = receiver(&stub.url, Arc::new(move |ids, _| { ended_cb.lock().unwrap().extend(ids.iter().cloned()); Ok(()) }), None, None);
+    rx.start().unwrap();
+    rx.stop();
+    rx.track("Y-1", &login_of("yara", "IDP-Y1"), None);
+    let subject = json!({"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:yara"});
+    let at = |secs: u64| { let mut extra = Map::new(); extra.insert("__iat".into(), json!(secs)); extra };
+    stub.put_set(event("account_disabled"), subject.clone(), at(now_secs() - 120), None, "", "");
+    rx.poll_once().unwrap();
+    assert!(ended.lock().unwrap().is_empty(), "signed in 120 s after the iat: kept");
+    rx.track("Y-1", &login_of("yara", "IDP-Y1"), None);
+    stub.put_set(event("account_disabled"), subject, at(now_secs() - 30), None, "", "");
+    rx.poll_once().unwrap();
+    assert_eq!(ended.lock().unwrap().clone(), vec!["Y-1".to_string()], "30 s after the iat: ended, and a re-track keeps the sign-in time");
+}
+
 #[test]
 fn an_account_wide_event_naming_a_session_ends_every_session_of_the_person() {
     let stub = start_transmitter(false);

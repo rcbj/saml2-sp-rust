@@ -684,9 +684,9 @@ impl SignalsReceiver {
                 body.get("subject").cloned().unwrap_or(Value::Null)
             };
             let subject = subject_of(&subject_source, &issuer);
-            let sessions = self.sessions_for(&event_type, &subject);
-            let mut ends = self.inner.end_on.get(&event_type).copied().unwrap_or(false) && !sessions.is_empty();
             let iat = payload.get("iat").and_then(|v| v.as_f64());
+            let sessions = self.signed_in_by(self.sessions_for(&event_type, &subject), iat);
+            let mut ends = self.inner.end_on.get(&event_type).copied().unwrap_or(false) && !sessions.is_empty();
             let txn = payload.get("txn").and_then(|v| v.as_str()).map(str::to_string);
             let mut signal = SignalEvent {
                 event_type: event_type.clone(),
@@ -747,9 +747,34 @@ impl SignalsReceiver {
         if let Some(email) = subject.get("email").filter(|s| !s.is_empty()) {
             return self.inner.index.by_email(email);
         }
-        // An account-wide event that names only a session: that session.
-        by_session
+        // An account-wide event that names only a session: every session of
+        // the people who own a session there, and that session's alone when
+        // nobody does.
+        let mut owners: Vec<String> = by_session.iter().filter_map(|local_id| self.inner.index.get(local_id)).map(|record| record.person).filter(|person| !person.is_empty()).collect();
+        owners.sort();
+        owners.dedup();
+        if owners.is_empty() {
+            return by_session;
+        }
+        let mut out: Vec<String> = owners.iter().flat_map(|person| self.inner.index.by_person(person)).collect();
+        for local_id in by_session {
+            if !out.contains(&local_id) {
+                out.push(local_id);
+            }
+        }
+        out
     }
+
+    /// A SET ends only sessions signed in at or before the earlier of its
+    /// `iat` and its arrival plus a minute; a session whose sign-in time is
+    /// unknown counts as covered.
+    fn signed_in_by(&self, sessions: Vec<String>, iat: Option<f64>) -> Vec<String> {
+        let arrival = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let iat_ms = iat.filter(|at| *at > 0.0).map(|at| (at * 1000.0) as u64).unwrap_or(arrival);
+        let cutoff = iat_ms.min(arrival).saturating_add(60_000);
+        sessions.into_iter().filter(|local_id| self.inner.index.created_at_ms(local_id).map_or(true, |at| at <= cutoff)).collect()
+    }
+
 
     /// Asks the transmitter to deliver a verification event.
     pub fn verify(&self, state_value: &str) -> Result<(), SamlError> {
