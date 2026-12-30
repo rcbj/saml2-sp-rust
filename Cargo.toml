@@ -20,6 +20,7 @@ aes-gcm = "0.11"
 aes-kw = "0.3"
 hkdf = "0.13"
 ml-kem = "0.3.8"
+anyhow = "1"
 base64 = "0.23"
 cbc = "0.2"
 cipher = "0.5"
@@ -54,6 +55,17 @@ ua-cryptography-xml-c14n = "0.1"
 # `unversioned` transport API, so a ureq minor release may need it adjusted.
 ureq = { version = "3.5", default-features = false }
 url = "2"
+# The standard XML Signature and XML Encryption library (BSD-2-Clause), on
+# its RustCrypto provider: src/xmlprovider.rs routes every row of the
+# algorithm table (src/cryptotable.rs) marked `standard` to it.
+bergshamra = { version = "=0.12.3", default-features = false, features = ["rustcrypto", "post-quantum"] }
+# The provider types bergshamra's ECDH-ES API takes (EcCurve, KeyAlgorithm);
+# the same crate bergshamra already builds, with the features it selects.
+kryptering = { version = "=0.8.3", default-features = false }
+# The standard JOSE library (MIT OR Apache-2.0), RustCrypto backends only,
+# never OpenSSL (josekit needs a Rust backend for every algorithm it has,
+# so every one is enabled; this crate verifies JWS only): src/joseprovider.rs.
+josekit = { version = "=0.11.1", default-features = false, features = ["aes-cbc-hmac-rustcrypto", "aes-gcm-rustcrypto", "aes-kw-rustcrypto", "ec-rustcrypto", "ed25519-dalek", "ed448-goldilocks-plus", "hmac-rustcrypto", "pbkdf2-rustcrypto", "rsa-rustcrypto", "x25519-dalek", "x448-goldilocks-plus"] }
 x509-parser = "0.18"
 # The embedded iya-sts PEP (the `pep` feature; iya-sts#1206).
 iya-pep = { version = "0.1.0", optional = true }

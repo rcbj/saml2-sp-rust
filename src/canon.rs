@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-use sha2::{Digest, Sha256, Sha384, Sha512};
 use ua_cryptography_xml_c14n::roxmltree::{Document, Node};
 use ua_cryptography_xml_c14n::{canonicalize, Algorithm, DocumentText};
 
 use crate::error::{err, SamlError};
-use crate::keys::{b64_decode, b64_standard, certificate_pem, pem_body};
-use crate::xmlsigalg::{self, XmlKey};
+use crate::cryptotable::Provider;
+use crate::keys::{b64_standard, certificate_pem, pem_body};
+use crate::xmlprovider;
+use crate::xmlsigalg;
 use crate::xml::{
     escape_xml, has_doctype, or_none, or_nothing, Elem, C14N10, C14N10_COMMENTS, DIGEST_256, DIGEST_384, DIGEST_512,
     ENVELOPED, EXC_C14N, EXC_C14N_COMMENTS, NS_DSIG, NS_SAML,
@@ -63,49 +64,18 @@ fn algorithm_of(parent: Node<'_, '_>, local: &str) -> String {
     direct_children(parent, NS_DSIG, local).first().and_then(|n| n.attribute("Algorithm")).unwrap_or("").to_string()
 }
 
-fn compact_text(node: Node<'_, '_>) -> String {
-    let mut out = String::new();
-    for desc in node.descendants() {
-        if desc.is_text() {
-            if let Some(text) = desc.text() {
-                out.push_str(text);
-            }
-        }
-    }
-    out.split_whitespace().collect()
-}
-
-fn inclusive_prefixes(transform: Node<'_, '_>) -> Vec<String> {
-    for child in transform.children() {
-        if child.is_element() && child.tag_name().name() == "InclusiveNamespaces" {
-            return child.attribute("PrefixList").unwrap_or("").split_whitespace().map(str::to_string).collect();
-        }
-    }
-    Vec::new()
-}
-
-fn c14n_alg(uri: &str) -> Result<Algorithm, SamlError> {
-    Algorithm::from_uri(uri).ok_or_else(|| err("signature", format!("the signature uses the canonicalization {}, which is refused", or_none(uri))))
-}
-
 fn find_id<'a, 'b>(doc: &'a Document<'b>, id: &str) -> Option<Node<'a, 'b>> {
     doc.descendants().find(|n| {
         n.is_element() && ["ID", "Id", "id"].iter().any(|name| n.attribute(*name) == Some(id))
     })
 }
 
-fn digest_bytes(alg: &str, data: &[u8]) -> Result<Vec<u8>, SamlError> {
-    Ok(match alg {
-        DIGEST_256 => Sha256::digest(data).to_vec(),
-        DIGEST_384 => Sha384::digest(data).to_vec(),
-        DIGEST_512 => Sha512::digest(data).to_vec(),
-        _ => return Err(err("signature", format!("a signature digests with {}, which is refused", or_none(alg)))),
-    })
-}
-
 /// Verifies the enveloped signature of the element with `element_id`.
 /// `Ok(None)` means the element is not signed. `Ok(Some(xml))` is its exclusive
 /// canonical form with that signature removed, so a nested signature remains.
+/// The most ds:Signature elements a SAML message may carry.
+const MAX_SIGNATURES: usize = 3;
+
 pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], what: &str) -> Result<Option<String>, SamlError> {
     if has_doctype(xml) {
         return Err(err("xml", format!("{what} carries a DOCTYPE or an entity declaration, which SAML never needs")));
@@ -123,6 +93,12 @@ pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], w
         return Err(err("validation", format!("<{}> has more than one <Signature>", element.tag_name().name())));
     }
     let signature = signatures[0];
+    // bergshamra verifies every ds:Signature in the document; a SAML message
+    // carries at most MAX_SIGNATURES (ArtifactResponse, Response, assertion).
+    let all = doc.descendants().filter(|n| same(*n, NS_DSIG, "Signature")).count();
+    if all > MAX_SIGNATURES {
+        return Err(err("signature", format!("{what} is in a message with {all} signatures; at most {MAX_SIGNATURES} are accepted")));
+    }
     let signed_info = direct_children(signature, NS_DSIG, "SignedInfo");
     if signed_info.len() != 1 {
         return Err(err("signature", format!("{what}'s signature has no SignedInfo")));
@@ -133,6 +109,12 @@ pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], w
         return Err(err("signature", format!("{what}'s signature uses the canonicalization {}, which is refused", or_none(&c14n_method))));
     }
     let sig_alg = algorithm_of(signed_info, "SignatureMethod");
+    // A SignatureMethod carries no parameters here: no HMAC output length,
+    // and post-quantum XML signatures require the empty context.
+    let methods = direct_children(signed_info, NS_DSIG, "SignatureMethod");
+    if methods.len() != 1 || methods[0].children().any(|c| c.is_element()) {
+        return Err(err("signature", format!("{what}'s SignatureMethod carries parameters, which are refused: post-quantum XML signatures require the empty context")));
+    }
     if !xmlsigalg::is_method(&sig_alg) {
         return Err(err("signature", format!("{what}'s signature uses {}, which is refused (accepted: {}; SHA-1 is not)", or_none(&sig_alg), xmlsigalg::XML_METHOD_NAMES)));
     }
@@ -153,21 +135,13 @@ pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], w
     if let Some(transforms_el) = direct_children(reference, NS_DSIG, "Transforms").into_iter().next() {
         transforms = direct_children(transforms_el, NS_DSIG, "Transform");
     }
-    let mut saw_enveloped = false;
     // XMLDSig 4.4.3.2: with no canonicalization Transform (none at all, or only
     // enveloped-signature, as iya-sts's ECDSA signatures list), the node-set is
-    // serialized with inclusive Canonical XML 1.0.
-    let mut final_alg = C14N10.to_string();
-    let mut prefixes = Vec::new();
+    // serialized with inclusive Canonical XML 1.0. The provider does that; what
+    // is checked here is only that every Transform is one this library allows.
     for transform in &transforms {
         let alg = transform.attribute("Algorithm").unwrap_or("");
-        if alg == ENVELOPED {
-            saw_enveloped = true;
-            continue;
-        }
-        if matches!(alg, EXC_C14N | EXC_C14N_COMMENTS | C14N10 | C14N10_COMMENTS) {
-            final_alg = alg.to_string();
-            prefixes = inclusive_prefixes(*transform);
+        if matches!(alg, ENVELOPED | EXC_C14N | EXC_C14N_COMMENTS | C14N10 | C14N10_COMMENTS) {
             continue;
         }
         return Err(err("signature", format!("{what}'s signature uses the transform {}, which is refused", or_none(alg))));
@@ -175,50 +149,39 @@ pub(crate) fn verify_signed_id(xml: &str, element_id: &str, certs: &[Vec<u8>], w
     if certs.is_empty() {
         return Err(err("signature", format!("no signing certificate is known for the identity provider, so {what} cannot be verified")));
     }
-    let prefix_refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
-    let excluded = if saw_enveloped { Some(signature) } else { None };
-    let reference_bytes = canonicalize(element, c14n_alg(&final_alg)?, &prefix_refs, excluded);
-    let digest_value = direct_children(reference, NS_DSIG, "DigestValue");
-    let got = b64_decode(digest_value.first().map(|n| compact_text(*n)).unwrap_or_default().as_str())
-        .map_err(|_| err("signature", format!("{what}'s signature does not verify against the identity provider's certificate: the digest is not base64")))?;
-    let want = digest_bytes(&digest_alg, &reference_bytes)?;
-    if got != want {
-        return Err(err("signature", format!("{what}'s signature does not verify against the identity provider's certificate: the signature does not verify")));
+    // The canonicalization, the digest, the SignatureValue and the key are the
+    // provider's (cryptotable.rs); every SignatureMethod this library accepts
+    // from an identity provider is a `Standard` row, verified by bergshamra.
+    let verified = match xmlprovider::signature_provider(&sig_alg) {
+        Some(Provider::Standard) => xmlprovider::verify_enveloped(xml, element_id, certs, xmlprovider::C14nMode::Exclusive, &[]),
+        _ => None,
+    };
+    match verified {
+        Some(stripped) => Ok(Some(stripped)),
+        None => Err(err("signature", format!("{what}'s signature does not verify against the identity provider's certificate: the signature does not verify"))),
     }
-    let info_method = direct_children(signed_info, NS_DSIG, "CanonicalizationMethod");
-    let info_prefixes = info_method.first().map(|n| inclusive_prefixes(*n)).unwrap_or_default();
-    let info_refs: Vec<&str> = info_prefixes.iter().map(String::as_str).collect();
-    let signed_bytes = canonicalize(signed_info, c14n_alg(&c14n_method)?, &info_refs, None);
-    let signature_value = direct_children(signature, NS_DSIG, "SignatureValue");
-    let sig_bytes = b64_decode(signature_value.first().map(|n| compact_text(*n)).unwrap_or_default().as_str())
-        .map_err(|_| err("signature", format!("{what}'s signature does not verify against the identity provider's certificate: the signature value is not base64")))?;
-    let mut verified = false;
-    for der in certs {
-        let Some(key) = XmlKey::from_certificate(der) else { continue };
-        if xmlsigalg::verify(&key, &sig_alg, &signed_bytes, &sig_bytes) {
-            verified = true;
-            break;
-        }
-    }
-    if !verified {
-        return Err(err("signature", format!("{what}'s signature does not verify against the identity provider's certificate: the signature does not verify")));
-    }
-    let stripped = canonicalize(element, Algorithm::Exclusive, &[], Some(signature));
-    String::from_utf8(stripped).map(Some).map_err(|_| err("signature", format!("{what}'s signature does not verify against the identity provider's certificate: the signature does not verify")))
 }
 
 
 pub(crate) fn sign_enveloped(xml: &str, element_id: &str, key: &crate::sigsign::SigningKey, method: &str, cert_der: &[u8]) -> Result<String, SamlError> {
+    crate::xmlsign::check_method(key, method).map_err(|e| err("signature", format!("the message could not be signed: {e}")))?;
     let text = DocumentText::decode(xml.as_bytes()).map_err(|e| err("xml", format!("the message to sign is not well-formed XML: {e}")))?;
     let doc = text.parse().map_err(|e| err("xml", format!("the message to sign is not well-formed XML: {e}")))?;
     let Some(target) = find_id(&doc, element_id) else {
         return Err(err("signature", format!("no element has ID {element_id}")));
     };
-    let reference = canonicalize(target, Algorithm::Exclusive, &[], None);
+    let insert_at = issuer_end(text.as_str(), target);
     let (digest_uri, hash) = crate::xmlsign::digest_for(method);
+    if xmlprovider::signature_provider(method) == Some(Provider::Standard) {
+        // bergshamra fills the template's DigestValue and SignatureValue.
+        let mut template = text.as_str().to_string();
+        template.insert_str(insert_at, &signature_xml(element_id, method, digest_uri, "", cert_der).replacen("@@SIG@@", "", 1));
+        return xmlprovider::sign_template(&template, key).map_err(|e| err("signature", format!("the message could not be signed: {e}")));
+    }
+    // An `Iya` row (cryptotable.rs): this crate canonicalizes and signs.
+    let reference = canonicalize(target, Algorithm::Exclusive, &[], None);
     let digest = b64_standard(&hash.digest(&reference));
     let signature = signature_xml(element_id, method, digest_uri, &digest, cert_der);
-    let insert_at = issuer_end(text.as_str(), target);
     let mut with_sig = text.as_str().to_string();
     with_sig.insert_str(insert_at, &signature);
     let text2 = DocumentText::decode(with_sig.as_bytes()).map_err(|e| err("xml", format!("the message to sign is not well-formed XML: {e}")))?;
